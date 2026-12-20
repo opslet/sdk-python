@@ -54,6 +54,33 @@ jobs:
           ls -lh release-assets
           cat release-assets/SHA256SUMS.txt
 
+      - name: Smoke test wheel in Docker
+        run: |
+          docker run --rm -v "${{ github.workspace }}/release-assets:/dist:ro" python:3.12-slim sh -ec '
+            pip install --no-cache-dir -q /dist/*.whl
+            python - <<PY
+          from opslet_sdk import (
+              ConsoleHub,
+              DirectClient,
+              Frame,
+              FrameDecoder,
+              MqttBridge,
+              StreamKind,
+              create_asgi_app,
+              sec,
+          )
+
+          hub = ConsoleHub(token="secret")
+          app = create_asgi_app(hub)
+          client = DirectClient("http://127.0.0.1:8380", token="secret")
+          frame = Frame(kind=StreamKind.STDOUT, stream_id=1, seq=1, flags=0, payload=b"smoke")
+          frames = FrameDecoder().feed(frame.encode())
+          assert len(frames) == 1 and frames[0].payload == b"smoke"
+          assert callable(app) and MqttBridge is not None and sec is not None
+          print("Docker wheel smoke test OK")
+          PY
+          '
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
