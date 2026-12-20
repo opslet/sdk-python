@@ -1,6 +1,10 @@
-# opslet-sdk
+<p align="center">
+  <img src="https://raw.githubusercontent.com/opslet/.github/main/assets/opslet-icon.svg" alt="opslet" width="72" height="72" />
+</p>
 
-English | [简体中文](https://github.com/opslet/sdk-python/blob/HEAD/README.zh-CN.md)
+<h1 align="center">opslet-sdk</h1>
+
+<p align="center">English | <a href="https://github.com/opslet/sdk-python/blob/HEAD/README.zh-CN.md">简体中文</a></p>
 
 Official Python `asyncio` client and Control Hub SDK for `opslet`, encapsulating wire-protocol codecs, direct connection client (`DirectClient`), reverse console (`ConsoleHub`), ASGI 3.0 adapter, and MQTT bridge.
 
