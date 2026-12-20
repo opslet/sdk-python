@@ -14,16 +14,16 @@ English | [简体中文](python.zh-CN.md)
   - `mqtt`: `paho-mqtt>=2.0.0` (required only when using `MqttBridge`)
   - `dev`: `paho-mqtt>=2.0.0`, `pytest>=8.0.0`, `pytest-asyncio>=0.24.0`, `uvicorn[standard]>=0.30.0`
 
-Install locally from the repository:
+Install from PyPI (or from a local checkout for development):
 
 ```bash
 # Base installation (direct connection + reverse HTTP/WS)
-pip install -e .
+pip install opslet-sdk
 
 # Enable MQTT bridge support
-pip install -e ".[mqtt]"
+pip install "opslet-sdk[mqtt]"
 
-# Development and testing environment (includes pytest, uvicorn, paho-mqtt)
+# Development and testing environment from a local checkout (includes pytest, uvicorn, paho-mqtt)
 pip install -e ".[dev]"
 ```
 

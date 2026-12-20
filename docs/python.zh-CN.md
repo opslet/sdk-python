@@ -14,16 +14,16 @@
   - `mqtt`：`paho-mqtt>=2.0.0`（仅使用 `MqttBridge` 时需要）
   - `dev`：`paho-mqtt>=2.0.0`、`pytest>=8.0.0`、`pytest-asyncio>=0.24.0`、`uvicorn[standard]>=0.30.0`
 
-从仓库本地安装：
+从 PyPI 安装（开发调试时可从本地仓库源码安装）：
 
 ```bash
 # 基础安装（正向直连 + 反向 HTTP/WS）
-pip install -e .
+pip install opslet-sdk
 
 # 启用 MQTT 桥接支持
-pip install -e ".[mqtt]"
+pip install "opslet-sdk[mqtt]"
 
-# 开发与测试环境（含 pytest、uvicorn、paho-mqtt）
+# 从本地仓库安装开发与测试环境（含 pytest、uvicorn、paho-mqtt）
 pip install -e ".[dev]"
 ```
 

@@ -30,12 +30,12 @@ Official Python `asyncio` client and Control Hub SDK for `opslet`, encapsulating
 
 ```bash
 # Base installation (direct connection + reverse HTTP/WS)
-pip install -e .
+pip install opslet-sdk
 
 # Enable MQTT bridge support
-pip install -e ".[mqtt]"
+pip install "opslet-sdk[mqtt]"
 
-# Development and testing environment
+# Development and testing environment (from a local checkout)
 pip install -e ".[dev]"
 ```
 
@@ -65,7 +65,7 @@ asyncio.run(main())
 
 ### Reverse Console Connection (`ConsoleHub` + `create_asgi_app`)
 
-Requires an ASGI server (such as `pip install uvicorn` or `pip install -e ".[dev]"`):
+Requires an ASGI server (such as `pip install uvicorn`):
 
 ```python
 import uvicorn

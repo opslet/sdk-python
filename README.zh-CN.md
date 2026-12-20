@@ -30,12 +30,12 @@
 
 ```bash
 # 基础安装（正向直连 + 反向 HTTP/WS）
-pip install -e .
+pip install opslet-sdk
 
 # 启用 MQTT 桥接支持
-pip install -e ".[mqtt]"
+pip install "opslet-sdk[mqtt]"
 
-# 开发与测试环境
+# 开发与测试环境（从本地仓库源码安装）
 pip install -e ".[dev]"
 ```
 
@@ -65,7 +65,7 @@ asyncio.run(main())
 
 ### 反向控制台（`ConsoleHub` + `create_asgi_app`）
 
-需先安装 ASGI 服务器（如 `pip install uvicorn` 或 `pip install -e ".[dev]"`）：
+需先安装 ASGI 服务器（如 `pip install uvicorn`）：
 
 ```python
 import uvicorn
