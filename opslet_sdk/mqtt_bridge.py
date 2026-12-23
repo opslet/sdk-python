@@ -27,12 +27,15 @@ from .protocol import (
 )
 from .sec import (
     SEC_OVERHEAD,
+    SEC_STATUS_MAX_SIZE,
+    SEC_STATUS_MIN_SIZE,
     RecType,
     SecSession,
     is_valid_ctrl_id,
     is_valid_mqtt_prefix,
     is_valid_node_id,
     mono_ms,
+    open_mqtt_status,
     peek_record,
 )
 from .xfer import _consume_future_exc
@@ -269,10 +272,12 @@ class MqttBridge:
     # Activation state machine
     # ------------------------------------------------------------------
 
-    def _ensure_sec_session(self, node_id: str) -> SecSession:
+    def _ensure_sec_session(self, node_id: str, encrypt: bool) -> SecSession:
         existing = self._node_sec.get(node_id)
         if existing is not None:
-            return existing
+            if existing.encrypt == encrypt:
+                return existing
+            self._node_sec.pop(node_id, None)
         if len(self._node_sec) >= _MAX_RATE_LIMIT_ENTRIES:
             now = mono_ms()
             for nid, sec in list(self._node_sec.items()):
@@ -285,7 +290,7 @@ class MqttBridge:
                     self._node_sec.pop(nid, None)
             if len(self._node_sec) >= _MAX_RATE_LIMIT_ENTRIES:
                 raise OpsletError(ErrorCode.INTERNAL_ERROR, "MQTT session table is full")
-        created = SecSession(is_agent=False)
+        created = SecSession(is_agent=False, encrypt=encrypt)
         self._node_sec[node_id] = created
         return created
 
@@ -337,7 +342,14 @@ class MqttBridge:
             sk = await self.hub.resolve_secret(node_id)
             if not sk or epoch != self._connection_epoch:
                 return
-            sec = self._ensure_sec_session(node_id)
+            try:
+                encrypt = await self.hub.resolve_encrypt(node_id)
+            except Exception as exc:
+                _logger.error("resolve_encrypt failed for MQTT node %s: %s", node_id, exc)
+                return
+            if epoch != self._connection_epoch:
+                return
+            sec = self._ensure_sec_session(node_id, encrypt)
             self._pending_reactivation.discard(node_id)
             if not await self._perform_handshake(node_id, sec, sk, epoch):
                 return
@@ -1127,20 +1139,43 @@ class MqttBridge:
         if len(payload) > _MAX_MQTT_CTRL_BYTES:
             return
         try:
-            info = json.loads(payload.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            encrypt = await self.hub.resolve_encrypt(node_id)
+        except Exception as exc:
+            _logger.error("resolve_encrypt failed for MQTT status node %s: %s", node_id, exc)
             return
-        if not isinstance(info, dict):
-            return
+        if encrypt:
+            if len(payload) < SEC_STATUS_MIN_SIZE or len(payload) > SEC_STATUS_MAX_SIZE:
+                return
+            sk = await self.hub.resolve_secret(node_id)
+            if not sk:
+                return
+            status_topic = f"{self.prefix}/{node_id}/status"
+            pt = open_mqtt_status(sk, status_topic, payload)
+            if pt is None:
+                return
+            try:
+                info = json.loads(pt.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return
+            if not isinstance(info, dict) or info.get("node_id") != node_id:
+                return
+        else:
+            try:
+                info = json.loads(payload.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return
+            if not isinstance(info, dict):
+                return
         if info.get("online") is True:
             sec = self._node_sec.get(node_id)
             if node_id not in self._registered_nodes or sec is None or not sec.is_ready:
                 self._start_activation(node_id)
                 return
             # Existing live session: probe instead of resetting on an unsigned broadcast.
+            # Trigger probe first so the newly created probe/timer records this online signal.
+            self._trigger_liveness_probe(node_id)
             if node_id in self._probe_tasks or node_id in self._delayed_probe_timers:
                 self._online_during_probe.add(node_id)
-            self._trigger_liveness_probe(node_id)
         elif info.get("online") is False:
             self._trigger_liveness_probe(node_id)
 

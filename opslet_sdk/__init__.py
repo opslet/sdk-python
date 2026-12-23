@@ -6,7 +6,14 @@
 from . import sec
 from .adapters import create_asgi_app
 from .client import DirectClient, ExecResult, OutputCallback, OutputChunk, RemoteTask
-from .console import ConsoleHub, NodeEventCallback, NodeHandle, SecretProvider, StagedFile
+from .console import (
+    ConsoleHub,
+    EncryptProvider,
+    NodeEventCallback,
+    NodeHandle,
+    SecretProvider,
+    StagedFile,
+)
 from .mqtt_bridge import MqttBridge
 from .protocol import (
     ErrorCode,
@@ -46,6 +53,7 @@ __all__ = [
     "AtomicFileWriter",
     "ConsoleHub",
     "DirectClient",
+    "EncryptProvider",
     "Envelope",
     "ErrorCode",
     "ExecResult",

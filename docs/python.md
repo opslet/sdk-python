@@ -12,7 +12,8 @@ English | [简体中文](python.zh-CN.md)
 - **Required dependencies**: `httpx>=0.27.0`, `websockets>=12.0`
 - **Optional dependencies**:
   - `mqtt`: `paho-mqtt>=2.0.0` (required only when using `MqttBridge`)
-  - `dev`: `paho-mqtt>=2.0.0`, `pytest>=8.0.0`, `pytest-asyncio>=0.24.0`, `uvicorn[standard]>=0.30.0`
+  - `crypto`: `cryptography>=42.0.0` (required only when enabling optional payload encryption via `encrypt=True` or `encrypt_provider`)
+  - `dev`: `paho-mqtt>=2.0.0`, `cryptography>=42.0.0`, `pytest>=8.0.0`, `pytest-asyncio>=0.24.0`, `uvicorn[standard]>=0.30.0`
 
 Install from PyPI (or from a local checkout for development):
 
@@ -23,7 +24,10 @@ pip install opslet-sdk
 # Enable MQTT bridge support
 pip install "opslet-sdk[mqtt]"
 
-# Development and testing environment from a local checkout (includes pytest, uvicorn, paho-mqtt)
+# Enable optional payload encryption (ChaCha20-Poly1305 / ChaCha20)
+pip install "opslet-sdk[crypto]"
+
+# Development and testing environment from a local checkout (includes pytest, uvicorn, paho-mqtt, cryptography)
 pip install -e ".[dev]"
 ```
 
@@ -44,7 +48,7 @@ OPSLET_BIN=/path/to/opslet OPSLET_E2E_REQUIRE=1 pytest tests
 The top-level package `opslet_sdk` exports the following symbols:
 
 - **Client and tasks**: `DirectClient`, `RemoteTask`, `ExecResult`, `OutputChunk`, `OutputCallback`
-- **Reverse console and bridging**: `ConsoleHub`, `NodeHandle`, `StagedFile`, `SecretProvider`, `NodeEventCallback`, `MqttBridge`, `create_asgi_app`
+- **Reverse console and bridging**: `ConsoleHub`, `NodeHandle`, `StagedFile`, `SecretProvider`, `EncryptProvider`, `NodeEventCallback`, `MqttBridge`, `create_asgi_app`
 - **File transfer utilities and types**: `AtomicFileWriter`, `SlidingWindowSender`, `StreamFileReceiver`, `hash_file_streaming`, `FileSource`, `FileTarget`, `FileTransferResult`, `ProgressCallback`
 - **Protocol and errors**: `Envelope`, `Frame`, `FrameDecoder`, `StreamKind`, `ErrorCode`, `OpsletError`, `ProtocolError`, `error_name`, `is_binary_frame`, `is_json_envelope`, `is_valid_id`, `is_valid_op`, `new_msg_id`
 - **Protocol constants**: `PROTO_VER`, `FRAME_MAGIC`, `FRAME_HDR_SIZE`, `MAX_FRAME_PAYLOAD`, `FLAG_EOF`, `FLAG_ACK`, `FLAG_ERR`, `FLAG_MASK`
@@ -80,11 +84,13 @@ DirectClient(
     ssl_context: ssl.SSLContext | None = None,
     ws_ping_interval: float | None = None,
     on_disconnect: Callable[[str], Any] | None = None,
+    encrypt: bool = False,
 )
 ```
 
 - **`url`**: Agent endpoint URL; supports `http://`, `https://`, `ws://`, and `wss://`.
 - **`token`**: Node shared secret (SK, required). HTTP requests automatically perform bidirectional `OPSLET-HMAC-SHA256` signing and clock-skew self-healing; WS automatically performs the 2-step binary handshake and outer secure record-layer framing.
+- **`encrypt`**: Enable optional opt-in payload encryption (default `False`). Requires `opslet-sdk[crypto]` (`cryptography>=42.0.0`); raises `OpsletError(ErrorCode.NOT_SUPPORTED)` immediately if missing. Must match the agent's `--encrypt` setting.
 - **`tls_ca` / `tls_cert` / `tls_key` / `tls_insecure` / `ssl_context`**: Custom TLS and mTLS configuration. `tls_cert` and `tls_key` must be provided as a pair; `tls_insecure=True` skips certificate and hostname verification; `ssl_context` cannot be combined with the flat TLS parameters above.
 - **`ws_ping_interval` / `on_disconnect`**: Optional WS ping keepalive interval in seconds (`None` keeps the `websockets` default, `<= 0` disables pings, `> 0` sets both ping interval and pong timeout) and unexpected WS disconnect callback (supports sync or async callables).
 - **`transport`**:
@@ -165,6 +171,8 @@ ConsoleHub(
     token: str | None = None,
     *,
     secret_provider: SecretProvider | None = None,
+    encrypt: bool = False,
+    encrypt_provider: EncryptProvider | None = None,
     poll_interval_ms: int = 5000,
     long_poll_ms: int = 0,
     rpc_timeout: float = 30.0,
@@ -179,6 +187,7 @@ ConsoleHub(
   - HTTP endpoints (`/poll`, `/reply`, `/frames`, `/file/{xfer_id}`) use bidirectional `OPSLET-HMAC-SHA256` request/response verification and a bounded nonce cache; WS (`/ws`) and MQTT use the 2-step binary handshake and outer secure record layer.
   - When `secret_provider(node_id: str) -> str | None | Awaitable[str | None]` is provided, the shared secret is resolved dynamically per `node_id` (returning `None` or an empty string rejects the node).
   - Otherwise, if `token` is non-empty, all nodes share that secret; if neither is configured, the constructor immediately raises `OpsletError(ErrorCode.BAD_REQUEST)`.
+- **`encrypt` / `encrypt_provider`**: Optional payload encryption policy (default `False`). `encrypt_provider(node_id: str) -> bool | Awaitable[bool]` resolves encryption per node (takes precedence over `encrypt`, fail-closed on error or non-boolean return). Enabling encryption requires `opslet-sdk[crypto]`.
 - **`poll_interval_ms`**: Suggested polling interval returned to agents in reverse HTTP responses (minimum `100ms`).
 - **`long_poll_ms`**: Reverse HTTP long-poll wait window, range `0..25000ms` (`0` returns immediately).
 - **`rpc_timeout` / `xfer_timeout`**: Default control RPC and file transfer idle/ACK timeouts in seconds.

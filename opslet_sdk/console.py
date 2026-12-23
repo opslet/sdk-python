@@ -34,7 +34,7 @@ from .protocol import (
     new_msg_id,
     now_ms,
 )
-from .sec import HttpNonceCache
+from .sec import HttpNonceCache, ensure_crypto_available
 from .xfer import (
     DEFAULT_STREAM_CHUNK_SIZE,
     DEFAULT_STREAM_SEGMENT_SIZE,
@@ -54,6 +54,7 @@ from .xfer import (
 
 TransportType = Literal["http", "ws", "mqtt"]
 SecretProvider = Callable[[str], str | None | Awaitable[str | None]]
+EncryptProvider = Callable[[str], bool | Awaitable[bool]]
 NodeEventCallback = Callable[["NodeHandle"], Any]
 
 _MAX_PENDING_HTTP_MSGS = 256
@@ -696,6 +697,8 @@ class ConsoleHub:
         token: str | None = None,
         *,
         secret_provider: SecretProvider | None = None,
+        encrypt: bool = False,
+        encrypt_provider: EncryptProvider | None = None,
         poll_interval_ms: int = 5000,
         long_poll_ms: int = 0,
         rpc_timeout: float = 30.0,
@@ -708,8 +711,14 @@ class ConsoleHub:
             raise OpsletError(
                 ErrorCode.BAD_REQUEST, "ConsoleHub requires token or secret_provider"
             )
+        if not isinstance(encrypt, bool):
+            raise OpsletError(ErrorCode.BAD_REQUEST, "encrypt must be a boolean")
+        if encrypt:
+            ensure_crypto_available()
         self._token = token
         self._secret_provider = secret_provider
+        self._encrypt = encrypt
+        self._encrypt_provider = encrypt_provider
         self.http_nonce_cache = HttpNonceCache()
         self.poll_interval_ms = max(100, int(poll_interval_ms))
         self.long_poll_ms = max(0, min(25000, int(long_poll_ms)))
@@ -916,6 +925,23 @@ class ConsoleHub:
         if self._token:
             return self._token
         return None
+
+    async def resolve_encrypt(self, node_id: str) -> bool:
+        if self._encrypt_provider is not None:
+            res = self._encrypt_provider(node_id)
+            if inspect.isawaitable(res):
+                res = await res
+            if not isinstance(res, bool):
+                raise OpsletError(
+                    ErrorCode.INTERNAL_ERROR,
+                    f"encrypt_provider must return bool for node {node_id!r}",
+                )
+            if res:
+                ensure_crypto_available()
+            return res
+        if self._encrypt:
+            ensure_crypto_available()
+        return self._encrypt
 
     def _get_or_create_session(
         self, node_id: str, transport_type: TransportType

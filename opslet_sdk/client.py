@@ -40,8 +40,11 @@ from .protocol import (
 )
 from .sec import (
     HANDSHAKE_TIMEOUT_MS,
+    SEC_MAGIC,
+    SEC_OVERHEAD,
     RecType,
     SecSession,
+    ensure_crypto_available,
     mono_ms,
     peek_record,
 )
@@ -127,13 +130,19 @@ class DirectClient:
         tls_key: str | os.PathLike[str] | None = None,
         tls_insecure: bool = False,
         ssl_context: ssl.SSLContext | None = None,
+        encrypt: bool = False,
         ws_ping_interval: float | None = None,
         on_disconnect: Callable[[str], Any] | None = None,
     ) -> None:
         if not token:
             raise OpsletError(ErrorCode.BAD_REQUEST, "authentication token is required")
+        if not isinstance(encrypt, bool):
+            raise OpsletError(ErrorCode.BAD_REQUEST, "encrypt must be a boolean")
+        if encrypt:
+            ensure_crypto_available()
         self.url = url
         self._token = token
+        self._encrypt = encrypt
         self.requested_transport = transport
         self.timeout = timeout
         self._ws_ping_interval = ws_ping_interval
@@ -153,6 +162,7 @@ class DirectClient:
             get_token=lambda: self._token,
             default_timeout=self.timeout,
             ssl_context=self._ssl_context,
+            encrypt=self._encrypt,
         )
         self._ws: Any = None
         self._ws_sec: SecSession | None = None
@@ -197,7 +207,7 @@ class DirectClient:
             _logger.warning("DirectClient on_disconnect callback failed: %s", exc)
 
     async def _ws_handshake(self, ws: Any) -> SecSession:
-        sec = SecSession(is_agent=False)
+        sec = SecSession(is_agent=False, encrypt=self._encrypt)
         init_pkt = sec.build_init(self._token, "ws-dir:c2a", "")
         await ws.send(init_pkt)
         hs_timeout = min(self.timeout, HANDSHAKE_TIMEOUT_MS / 1000.0)
@@ -430,6 +440,14 @@ class DirectClient:
                     close_code = 4401
                     break
                 raw = bytes(message)
+                if (
+                    len(raw) >= SEC_OVERHEAD
+                    and raw[:2] == SEC_MAGIC
+                    and raw[2] != ws_sec.expected_ver_alg
+                ):
+                    reason = "websocket protocol mode mismatch"
+                    close_code = 4401
+                    break
                 rec = peek_record(raw)
                 if rec is None:
                     _logger.debug("dropped non-record WS payload (%d bytes)", len(raw))
@@ -442,6 +460,10 @@ class DirectClient:
                         break
                     continue
                 status, rec_type, payload, _ = ws_sec.unwrap_data("ws-dir:a2c", raw)
+                if status == "ver_mismatch":
+                    reason = "websocket protocol mode mismatch"
+                    close_code = 4401
+                    break
                 if status != "ok":
                     _logger.debug("dropped WS security record with status=%s", status)
                     continue

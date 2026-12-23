@@ -18,11 +18,18 @@ from ..protocol import Envelope, ErrorCode, OpsletError
 from ..sec import (
     EMPTY_SHA256_HEX,
     HANDSHAKE_TIMEOUT_MS,
+    SEC_MAGIC,
+    SEC_OVERHEAD,
+    ChaCha20Stream,
     HttpReqContext,
     HttpVerifyStatus,
     RecType,
     SecSession,
     build_http_resp_headers,
+    chacha20_xor,
+    derive_http_req_key,
+    derive_http_resp_key,
+    gen_nonce_hex,
     is_valid_node_id,
     peek_record,
     sha256_hex,
@@ -143,12 +150,17 @@ def _sig_header_pairs(
     status: int,
     content_sha256_hex: str,
     *,
+    resp_nonce_hex: str | None = None,
     include_server_ts: bool = False,
 ) -> list[tuple[bytes, bytes]]:
     if req_ctx is None:
         return []
     hdrs = build_http_resp_headers(
-        req_ctx, status, content_sha256_hex, include_server_ts=include_server_ts
+        req_ctx,
+        status,
+        content_sha256_hex,
+        resp_nonce_hex=resp_nonce_hex,
+        include_server_ts=include_server_ts,
     )
     return [(k.lower().encode("ascii"), v.encode("ascii")) for k, v in hdrs.items()]
 
@@ -162,17 +174,32 @@ async def _send_json(
     include_server_ts: bool = False,
 ) -> None:
     body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    wire_body = body
+    resp_nonce: str | None = None
+    content_type = b"application/json"
+    if req_ctx is not None and req_ctx.encrypted:
+        resp_nonce = gen_nonce_hex()
+        if body:
+            key, nonce12 = derive_http_resp_key(
+                req_ctx.sk, req_ctx.node_id, req_ctx.req_nonce, resp_nonce
+            )
+            wire_body = chacha20_xor(key, nonce12, body)
+            content_type = b"application/octet-stream"
     headers: list[tuple[bytes, bytes]] = [
-        (b"content-type", b"application/json"),
-        (b"content-length", str(len(body)).encode("ascii")),
+        (b"content-type", content_type),
+        (b"content-length", str(len(wire_body)).encode("ascii")),
     ]
     headers.extend(
         _sig_header_pairs(
-            req_ctx, status, sha256_hex(body), include_server_ts=include_server_ts
+            req_ctx,
+            status,
+            sha256_hex(wire_body),
+            resp_nonce_hex=resp_nonce,
+            include_server_ts=include_server_ts,
         )
     )
     await send({"type": "http.response.start", "status": status, "headers": headers})
-    await send({"type": "http.response.body", "body": body, "more_body": False})
+    await send({"type": "http.response.body", "body": wire_body, "more_body": False})
 
 
 async def _send_error(
@@ -292,6 +319,25 @@ def create_asgi_app(
             await _send_error(send, 401, ErrorCode.UNAUTHORIZED, "unauthorized", op="sys.auth")
             return
 
+        try:
+            expected_encrypt = await hub.resolve_encrypt(node_id)
+        except OpsletError as exc:
+            if exc.code == ErrorCode.NOT_SUPPORTED:
+                _logger.error("encryption unsupported for HTTP node %s: %s", node_id, exc.msg)
+                await _send_error(
+                    send, 501, ErrorCode.NOT_SUPPORTED, exc.msg, op="sys.auth"
+                )
+            else:
+                _logger.error("resolve_encrypt failed for HTTP node %s: %s", node_id, exc.msg)
+                await _send_error(
+                    send, 500, ErrorCode.INTERNAL_ERROR, "internal error", op="sys.auth"
+                )
+            return
+        except Exception as exc:
+            _logger.error("resolve_encrypt failed for HTTP node %s: %s", node_id, exc)
+            await _send_error(send, 500, ErrorCode.INTERNAL_ERROR, "internal error", op="sys.auth")
+            return
+
         # Strict spec order: verify format, HMAC, window, and nonce BEFORE reading POST body
         vstatus, req_ctx = verify_http_req(
             sk,
@@ -303,6 +349,7 @@ def create_asgi_app(
             _get_header(scope, b"x-opslet-ts"),
             _get_header(scope, b"x-opslet-nonce"),
             _get_header(scope, b"x-opslet-content-sha256"),
+            expected_encrypt=expected_encrypt,
             actual_body_sha256_hex=None if method == "POST" else EMPTY_SHA256_HEX,
             nonce_cache=hub.http_nonce_cache,
             scope_key=node_id,
@@ -364,6 +411,9 @@ def create_asgi_app(
                     req_ctx=req_ctx,
                 )
                 return
+            if req_ctx.encrypted and raw_body:
+                rk, rn = derive_http_req_key(req_ctx.sk, req_ctx.node_id, req_ctx.req_nonce)
+                raw_body = chacha20_xor(rk, rn, raw_body)
 
         if method == "POST" and subpath == "/poll":
             assert raw_body is not None
@@ -535,14 +585,31 @@ def create_asgi_app(
                         (b"content-length", str(length).encode("ascii")),
                     ]
 
+                file_resp_nonce: str | None = None
+                file_enc_key: bytes | None = None
+                file_enc_nonce: bytes | None = None
+                if req_ctx is not None and req_ctx.encrypted:
+                    file_resp_nonce = gen_nonce_hex()
+                    file_enc_key, file_enc_nonce = derive_http_resp_key(
+                        req_ctx.sk, req_ctx.node_id, req_ctx.req_nonce, file_resp_nonce
+                    )
+
                 def _read_range_bytes() -> bytes:
-                    return b"".join(staged.iter_range(start, end, 65536))
+                    data = b"".join(staged.iter_range(start, end, 65536))
+                    if file_enc_key is not None and file_enc_nonce is not None and data:
+                        return chacha20_xor(file_enc_key, file_enc_nonce, data)
+                    return data
 
                 def _hash_range() -> tuple[str, int]:
                     h = hashlib.sha256()
+                    enc1 = (
+                        ChaCha20Stream(file_enc_key, file_enc_nonce, 0)
+                        if (file_enc_key is not None and file_enc_nonce is not None)
+                        else None
+                    )
                     n = 0
                     for part in staged.iter_range(start, end, 65536):
-                        h.update(part)
+                        h.update(enc1.update(part) if enc1 is not None else part)
                         n += len(part)
                     return h.hexdigest(), n
 
@@ -587,7 +654,11 @@ def create_asgi_app(
                     live_mtime_ms = post_mtime_ms
                 if live_mtime_ms > 0:
                     base_hdrs.append((b"x-file-mtime", str(live_mtime_ms).encode("ascii")))
-                base_hdrs.extend(_sig_header_pairs(req_ctx, resp_status, chunk_sha))
+                base_hdrs.extend(
+                    _sig_header_pairs(
+                        req_ctx, resp_status, chunk_sha, resp_nonce_hex=file_resp_nonce
+                    )
+                )
 
                 await send({"type": "http.response.start", "status": resp_status, "headers": base_hdrs})
 
@@ -596,6 +667,11 @@ def create_asgi_app(
                     sent_bytes = len(buffered_chunk)
                 else:
                     sent_bytes = 0
+                    enc2 = (
+                        ChaCha20Stream(file_enc_key, file_enc_nonce, 0)
+                        if (file_enc_key is not None and file_enc_nonce is not None)
+                        else None
+                    )
                     reader = _RangeFileReader(staged, start, end, 65536)
                     try:
                         while True:
@@ -603,8 +679,9 @@ def create_asgi_app(
                             if chunk is None:
                                 break
                             sent_bytes += len(chunk)
+                            wire_chunk = enc2.update(chunk) if enc2 is not None else chunk
                             more = sent_bytes < length
-                            await send({"type": "http.response.body", "body": chunk, "more_body": more})
+                            await send({"type": "http.response.body", "body": wire_chunk, "more_body": more})
                         if sent_bytes < length:
                             raise OSError(
                                 f"staged file truncated during transfer: expected {length} bytes, read {sent_bytes}"
@@ -675,10 +752,17 @@ def create_asgi_app(
             await _send_close(4401)
             return
 
+        try:
+            expected_encrypt = await hub.resolve_encrypt(nid)
+        except Exception as exc:
+            _logger.error("resolve_encrypt failed for WS node %s: %s", nid, exc)
+            await _send_close(1011)
+            return
+
         rx_aad = f"ws-rev:a2c:{nid}"
         tx_aad = f"ws-rev:c2a:{nid}"
         channel_id = f"ws-rev:{nid}"
-        sec = SecSession(is_agent=False)
+        sec = SecSession(is_agent=False, encrypt=expected_encrypt)
         hs_res = sec.handle_init(
             sk,
             rx_aad,
@@ -738,6 +822,14 @@ def create_asgi_app(
                     await _send_close(1009)
                     break
 
+                if (
+                    len(raw) >= SEC_OVERHEAD
+                    and raw[:2] == SEC_MAGIC
+                    and raw[2] != sec.expected_ver_alg
+                ):
+                    await _send_close(4401)
+                    break
+
                 rec = peek_record(raw)
                 if rec is None:
                     if session is None:
@@ -772,6 +864,9 @@ def create_asgi_app(
                     continue
 
                 ustatus, rec_type, payload, _ = sec.unwrap_data(rx_aad, raw)
+                if ustatus == "ver_mismatch":
+                    await _send_close(4401)
+                    break
                 if ustatus != "ok":
                     if session is None:
                         await _send_close(4401)

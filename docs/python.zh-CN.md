@@ -12,7 +12,8 @@
 - **必选依赖**：`httpx>=0.27.0`、`websockets>=12.0`
 - **可选依赖**：
   - `mqtt`：`paho-mqtt>=2.0.0`（仅使用 `MqttBridge` 时需要）
-  - `dev`：`paho-mqtt>=2.0.0`、`pytest>=8.0.0`、`pytest-asyncio>=0.24.0`、`uvicorn[standard]>=0.30.0`
+  - `crypto`：`cryptography>=42.0.0`（仅启用可选载荷加密 `encrypt=True` 或 `encrypt_provider` 时需要）
+  - `dev`：`paho-mqtt>=2.0.0`、`cryptography>=42.0.0`、`pytest>=8.0.0`、`pytest-asyncio>=0.24.0`、`uvicorn[standard]>=0.30.0`
 
 从 PyPI 安装（开发调试时可从本地仓库源码安装）：
 
@@ -23,7 +24,10 @@ pip install opslet-sdk
 # 启用 MQTT 桥接支持
 pip install "opslet-sdk[mqtt]"
 
-# 从本地仓库安装开发与测试环境（含 pytest、uvicorn、paho-mqtt）
+# 启用可选载荷加密（ChaCha20-Poly1305 / ChaCha20）
+pip install "opslet-sdk[crypto]"
+
+# 从本地仓库安装开发与测试环境（含 pytest、uvicorn、paho-mqtt、cryptography）
 pip install -e ".[dev]"
 ```
 
@@ -44,7 +48,7 @@ OPSLET_BIN=/path/to/opslet OPSLET_E2E_REQUIRE=1 pytest tests
 顶层包 `opslet_sdk` 导出以下符号：
 
 - **客户端与任务**：`DirectClient`、`RemoteTask`、`ExecResult`、`OutputChunk`、`OutputCallback`
-- **反向控制台与桥接**：`ConsoleHub`、`NodeHandle`、`StagedFile`、`SecretProvider`、`NodeEventCallback`、`MqttBridge`、`create_asgi_app`
+- **反向控制台与桥接**：`ConsoleHub`、`NodeHandle`、`StagedFile`、`SecretProvider`、`EncryptProvider`、`NodeEventCallback`、`MqttBridge`、`create_asgi_app`
 - **文件传输工具与类型**：`AtomicFileWriter`、`SlidingWindowSender`、`StreamFileReceiver`、`hash_file_streaming`、`FileSource`、`FileTarget`、`FileTransferResult`、`ProgressCallback`
 - **协议与错误**：`Envelope`、`Frame`、`FrameDecoder`、`StreamKind`、`ErrorCode`、`OpsletError`、`ProtocolError`、`error_name`、`is_binary_frame`、`is_json_envelope`、`is_valid_id`、`is_valid_op`、`new_msg_id`
 - **协议常量**：`PROTO_VER`、`FRAME_MAGIC`、`FRAME_HDR_SIZE`、`MAX_FRAME_PAYLOAD`、`FLAG_EOF`、`FLAG_ACK`、`FLAG_ERR`、`FLAG_MASK`
@@ -80,11 +84,13 @@ DirectClient(
     ssl_context: ssl.SSLContext | None = None,
     ws_ping_interval: float | None = None,
     on_disconnect: Callable[[str], Any] | None = None,
+    encrypt: bool = False,
 )
 ```
 
 - **`url`**：受控端地址，支持 `http://`、`https://`、`ws://`、`wss://`。
 - **`token`**：节点共享密钥（SK，必填）；HTTP 请求自动执行 `OPSLET-HMAC-SHA256` 双向签名与时钟偏差自愈，WS 自动执行二进制 2 步握手与外层安全记录层封装。
+- **`encrypt`**：是否启用可选载荷加密（默认 `False`）。启用时依赖 `opslet-sdk[crypto]`（`cryptography>=42.0.0`），缺失时立即抛出 `OpsletError(ErrorCode.NOT_SUPPORTED)`；需与受控端 `--encrypt` 保持一致。
 - **`tls_ca` / `tls_cert` / `tls_key` / `tls_insecure` / `ssl_context`**：自定义 TLS 与 mTLS 配置。`tls_cert` 与 `tls_key` 须成对提供；`tls_insecure=True` 跳过证书与主机名校验；传入 `ssl_context` 时不可与上述扁平 TLS 参数混用。
 - **`ws_ping_interval` / `on_disconnect`**：可选 WS ping 保活间隔（秒；`None` 保持 `websockets` 默认行为，`<= 0` 关闭，`> 0` 同时作为 ping 间隔与 pong 超时）与 WS 意外断开回调（支持同步/异步函数）。
 - **`transport`**：
@@ -165,6 +171,8 @@ ConsoleHub(
     token: str | None = None,
     *,
     secret_provider: SecretProvider | None = None,
+    encrypt: bool = False,
+    encrypt_provider: EncryptProvider | None = None,
     poll_interval_ms: int = 5000,
     long_poll_ms: int = 0,
     rpc_timeout: float = 30.0,
@@ -179,6 +187,7 @@ ConsoleHub(
   - HTTP 端点（`/poll`、`/reply`、`/frames`、`/file/{xfer_id}`）使用 `OPSLET-HMAC-SHA256` 请求/响应双向验签与有界 Nonce 缓存；WS（`/ws`）与 MQTT 使用 2 步二进制握手与外层安全记录层。
   - 若提供 `secret_provider(node_id: str) -> str | None | Awaitable[str | None]`，按节点 ID 动态解析共享密钥（返回 `None`/空串表示拒绝）。
   - 否则若 `token` 非空则所有节点共用该密钥；两者均未配置时构造函数直接抛出 `OpsletError(ErrorCode.BAD_REQUEST)`。
+- **`encrypt` / `encrypt_provider`**：可选载荷加密策略（默认 `False`）。传入 `encrypt_provider(node_id: str) -> bool | Awaitable[bool]` 可按节点差异化决定是否加密（优先于 `encrypt`，回调抛错或返回非布尔值时按 fail-closed 拒绝）。启用加密需安装 `opslet-sdk[crypto]`。
 - **`poll_interval_ms`**：反向 HTTP 响应中下发给受控端的建议轮询间隔（下限 `100ms`）。
 - **`long_poll_ms`**：反向 HTTP 长轮询等待窗口，范围 `0..25000ms`（`0` 表示立即返回）。
 - **`rpc_timeout` / `xfer_timeout`**：默认控制 RPC 与文件传输空闲/ACK 超时（秒）。

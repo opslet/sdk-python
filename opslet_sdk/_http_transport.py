@@ -13,7 +13,7 @@ import os
 import re
 import ssl
 import threading
-from typing import Any, AsyncIterator, BinaryIO, Callable
+from typing import Any, AsyncIterator, Awaitable, BinaryIO, Callable
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 import httpx
@@ -21,8 +21,13 @@ import httpx
 from .protocol import Envelope, ErrorCode, OpsletError, ProtocolError
 from .sec import (
     EMPTY_SHA256_HEX,
+    ChaCha20Stream,
     adjusted_wall_ms,
     build_http_req_headers,
+    chacha20_xor,
+    derive_http_req_key,
+    derive_http_resp_key,
+    gen_nonce_hex,
     parse_u64_strict,
     sha256_hex,
     verify_http_resp,
@@ -70,10 +75,12 @@ class _DirectHttpTransport:
         get_token: Callable[[], str],
         default_timeout: float,
         ssl_context: ssl.SSLContext | None,
+        encrypt: bool = False,
     ) -> None:
         self._get_token = get_token
         self._default_timeout = default_timeout
         self._ssl_context = ssl_context
+        self._encrypt = bool(encrypt)
         self._http: httpx.AsyncClient | None = None
         self._http_base_path: str = ""
         self._clock_offset_ms: int = 0
@@ -94,13 +101,43 @@ class _DirectHttpTransport:
             await client.aclose()
 
     def _sign_http_headers(
-        self, method: str, path: str, raw_query: str, content_sha256_hex: str
+        self,
+        method: str,
+        path: str,
+        raw_query: str,
+        content_sha256_hex: str,
+        *,
+        req_nonce_hex: str | None = None,
     ) -> tuple[dict[str, str], str]:
         full_path = f"{self._http_base_path}{path}" if self._http_base_path else path
         req_ts = adjusted_wall_ms(self._clock_offset_ms)
         return build_http_req_headers(
-            self._get_token(), method, full_path, raw_query, "", content_sha256_hex, req_ts
+            self._get_token(),
+            method,
+            full_path,
+            raw_query,
+            "",
+            content_sha256_hex,
+            req_ts,
+            req_nonce_hex=req_nonce_hex,
+            encrypt=self._encrypt,
         )
+
+    def _encrypt_req_body(self, body: bytes) -> tuple[bytes, str | None, str]:
+        if not self._encrypt or not body:
+            return body, None, sha256_hex(body)
+        req_nonce = gen_nonce_hex()
+        key, nonce12 = derive_http_req_key(self._get_token(), "", req_nonce)
+        wire = chacha20_xor(key, nonce12, body)
+        return wire, req_nonce, sha256_hex(wire)
+
+    def _decrypt_resp_body(self, req_nonce: str, resp_nonce: str | None, wire: bytes) -> bytes:
+        if not self._encrypt or not wire:
+            return wire
+        if not resp_nonce:
+            raise OpsletError(ErrorCode.UNAUTHORIZED, "missing X-Opslet-Nonce in encrypted response")
+        key, nonce12 = derive_http_resp_key(self._get_token(), "", req_nonce, resp_nonce)
+        return chacha20_xor(key, nonce12, wire)
 
     def _verify_http_response(
         self,
@@ -111,8 +148,9 @@ class _DirectHttpTransport:
         req_nonce: str,
         *,
         body_sha256_hex: str | None = None,
-    ) -> tuple[bool, bool, str | None]:
+    ) -> tuple[bool, bool, str | None, str | None]:
         full_path = f"{self._http_base_path}{path}" if self._http_base_path else path
+        resp_nonce = resp.headers.get("X-Opslet-Nonce")
         ok, resp_ts, expected_sha = verify_http_resp(
             self._get_token(),
             resp.status_code,
@@ -123,19 +161,20 @@ class _DirectHttpTransport:
             req_nonce,
             resp.headers.get("X-Opslet-Sig"),
             resp.headers.get("X-Opslet-Ts"),
-            resp.headers.get("X-Opslet-Nonce"),
+            resp_nonce,
             resp.headers.get("X-Opslet-Content-Sha256"),
+            expected_encrypt=self._encrypt,
             actual_body_sha256_hex=body_sha256_hex,
         )
         if not ok:
-            return False, False, None
+            return False, False, None, None
         calibrated = False
         if resp.status_code == 401 and resp_ts is not None:
             srv_ts = parse_u64_strict(resp.headers.get("X-Opslet-Server-Ts"))
             if srv_ts is not None and srv_ts == resp_ts:
                 self._clock_offset_ms = srv_ts - wall_ms()
                 calibrated = True
-        return True, calibrated, expected_sha
+        return True, calibrated, expected_sha, resp_nonce
 
     async def _stream_bounded_response(
         self,
@@ -194,24 +233,28 @@ class _DirectHttpTransport:
         timeout: float | None = None,
         op: str = "http",
     ) -> httpx.Response:
-        body_sha = sha256_hex(body)
         full_path = f"{self._http_base_path}{path}" if self._http_base_path else path
         rel_url = f"{full_path}?{raw_query}" if raw_query else full_path
         for attempt in range(2):
-            headers, req_nonce = self._sign_http_headers(method, path, raw_query, body_sha)
-            if content_type is not None:
+            wire_body, preset_nonce, body_sha = self._encrypt_req_body(body)
+            headers, req_nonce = self._sign_http_headers(
+                method, path, raw_query, body_sha, req_nonce_hex=preset_nonce
+            )
+            if self._encrypt and wire_body:
+                headers["Content-Type"] = "application/octet-stream"
+            elif content_type is not None:
                 headers["Content-Type"] = content_type
             resp = await self._stream_bounded_response(
                 method,
                 rel_url,
-                content=body if body else None,
+                content=wire_body if wire_body else None,
                 headers=headers,
                 timeout=timeout,
                 max_bytes=_MAX_RPC_RESP_BODY_BYTES,
                 op=op,
                 timeout_msg=f"RPC '{op}' timed out",
             )
-            sig_ok, calibrated, _ = self._verify_http_response(
+            sig_ok, calibrated, _, resp_nonce = self._verify_http_response(
                 resp, method, path, raw_query, req_nonce, body_sha256_hex=sha256_hex(resp.content)
             )
             if resp.status_code == 401 and sig_ok and calibrated and attempt == 0:
@@ -221,6 +264,13 @@ class _DirectHttpTransport:
             if not sig_ok:
                 raise OpsletError(
                     ErrorCode.UNAUTHORIZED, "invalid HTTP response signature", op=op
+                )
+            if self._encrypt and resp.content:
+                plain_content = self._decrypt_resp_body(req_nonce, resp_nonce, resp.content)
+                return httpx.Response(
+                    status_code=resp.status_code,
+                    headers=resp.headers,
+                    content=plain_content,
                 )
             return resp
         raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", op=op)
@@ -255,24 +305,28 @@ class _DirectHttpTransport:
             if payload is not None
             else b""
         )
-        body_sha = sha256_hex(body_bytes) if body_bytes else EMPTY_SHA256_HEX
         full_url = f"{self._http_base_path}{rel_path}" if self._http_base_path else rel_path
         for attempt in range(2):
-            auth_hdrs, req_nonce = self._sign_http_headers(method, rel_path, "", body_sha)
+            wire_body, preset_nonce, body_sha = self._encrypt_req_body(body_bytes)
+            auth_hdrs, req_nonce = self._sign_http_headers(
+                method, rel_path, "", body_sha, req_nonce_hex=preset_nonce
+            )
             headers = dict(auth_hdrs)
-            if payload is not None:
+            if self._encrypt and wire_body:
+                headers["Content-Type"] = "application/octet-stream"
+            elif payload is not None:
                 headers["Content-Type"] = "application/json"
             resp = await self._stream_bounded_response(
                 method,
                 full_url,
-                content=body_bytes if body_bytes else None,
+                content=wire_body if wire_body else None,
                 headers=headers,
                 timeout=timeout_sec,
                 max_bytes=_MAX_PUT_RESP_BODY_BYTES,
                 op=op,
                 timeout_msg=f"{method} {rel_path} timed out",
             )
-            sig_ok, calibrated, _ = self._verify_http_response(
+            sig_ok, calibrated, _, resp_nonce = self._verify_http_response(
                 resp, method, rel_path, "", req_nonce, body_sha256_hex=sha256_hex(resp.content)
             )
             if resp.status_code == 401 and sig_ok and calibrated and attempt == 0:
@@ -283,14 +337,16 @@ class _DirectHttpTransport:
                 raise OpsletError(
                     ErrorCode.UNAUTHORIZED, f"invalid {method} response signature", op=op
                 )
+            plain_bytes = self._decrypt_resp_body(req_nonce, resp_nonce, resp.content)
+            plain_text = plain_bytes.decode("utf-8", errors="replace")
             parsed: dict[str, Any] = {}
             try:
-                j = resp.json()
+                j = json.loads(plain_bytes.decode("utf-8"))
                 if isinstance(j, dict):
                     parsed = j
             except Exception:
                 pass
-            return resp.status_code, parsed, resp.text
+            return resp.status_code, parsed, plain_text
         raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", op=op)
 
     async def _put_http_segment(
@@ -298,7 +354,8 @@ class _DirectHttpTransport:
         upload_id: str,
         offset: int,
         seg_len: int,
-        seg_sha: str,
+        seg_sha: str | None,
+        hash_with_stream: Callable[[ChaCha20Stream | None], Awaitable[str]] | None,
         body_iter: Callable[[], AsyncIterator[bytes]],
         timeout_sec: float,
     ) -> tuple[int, dict[str, Any], str]:
@@ -310,7 +367,29 @@ class _DirectHttpTransport:
             else f"{rel_path}?{raw_query}"
         )
         for attempt in range(2):
-            auth_hdrs, req_nonce = self._sign_http_headers("PUT", rel_path, raw_query, seg_sha)
+            preset_nonce: str | None = None
+            send_content: Any
+            if self._encrypt and seg_len > 0:
+                preset_nonce = gen_nonce_hex()
+                key, nonce12 = derive_http_req_key(self._get_token(), "", preset_nonce)
+                assert hash_with_stream is not None
+                eff_sha = await hash_with_stream(ChaCha20Stream(key, nonce12, 0))
+
+                async def _enc_body_iter(
+                    k: bytes = key, n12: bytes = nonce12
+                ) -> AsyncIterator[bytes]:
+                    enc = ChaCha20Stream(k, n12, 0)
+                    async for chunk in body_iter():
+                        yield enc.update(chunk)
+
+                send_content = _enc_body_iter()
+            else:
+                eff_sha = seg_sha if seg_sha is not None else EMPTY_SHA256_HEX
+                send_content = b"" if seg_len == 0 else body_iter()
+
+            auth_hdrs, req_nonce = self._sign_http_headers(
+                "PUT", rel_path, raw_query, eff_sha, req_nonce_hex=preset_nonce
+            )
             headers: dict[str, str] = {
                 "Content-Type": "application/octet-stream",
                 "Content-Length": str(seg_len),
@@ -319,14 +398,14 @@ class _DirectHttpTransport:
             resp = await self._stream_bounded_response(
                 "PUT",
                 full_url,
-                content=b"" if seg_len == 0 else body_iter(),
+                content=send_content,
                 headers=headers,
                 timeout=timeout_sec,
                 max_bytes=_MAX_PUT_RESP_BODY_BYTES,
                 op="file.put",
                 timeout_msg="HTTP segment upload timed out",
             )
-            sig_ok, calibrated, _ = self._verify_http_response(
+            sig_ok, calibrated, _, resp_nonce = self._verify_http_response(
                 resp, "PUT", rel_path, raw_query, req_nonce, body_sha256_hex=sha256_hex(resp.content)
             )
             if resp.status_code == 401 and sig_ok and calibrated and attempt == 0:
@@ -337,14 +416,16 @@ class _DirectHttpTransport:
                 raise OpsletError(
                     ErrorCode.UNAUTHORIZED, "invalid PUT response signature", op="file.put"
                 )
+            plain_bytes = self._decrypt_resp_body(req_nonce, resp_nonce, resp.content)
+            plain_text = plain_bytes.decode("utf-8", errors="replace")
             parsed: dict[str, Any] = {}
             try:
-                j = resp.json()
+                j = json.loads(plain_bytes.decode("utf-8"))
                 if isinstance(j, dict):
                     parsed = j
             except Exception:
                 pass
-            return resp.status_code, parsed, resp.text
+            return resp.status_code, parsed, plain_text
         raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", op="file.put")
 
     async def put_file(
@@ -436,7 +517,8 @@ class _DirectHttpTransport:
         async def _upload_seg_retry(
             seg_off: int,
             seg_len: int,
-            seg_sha: str,
+            seg_sha: str | None,
+            hash_with_stream: Callable[[ChaCha20Stream | None], Awaitable[str]] | None,
             make_iter: Callable[[], AsyncIterator[bytes]],
             *,
             allow_forward_resync: bool,
@@ -448,7 +530,7 @@ class _DirectHttpTransport:
                     await asyncio.sleep(min(4.0, 0.5 * (1 << (attempt - 1))))
                 try:
                     sc, p, rt = await self._put_http_segment(
-                        upload_id, seg_off, seg_len, seg_sha, make_iter, eff_timeout
+                        upload_id, seg_off, seg_len, seg_sha, hash_with_stream, make_iter, eff_timeout
                     )
                 except (OpsletError, httpx.HTTPError) as exc:
                     last_err = exc
@@ -524,7 +606,11 @@ class _DirectHttpTransport:
                     while offset < expected_size:
                         seg_len = min(seg_size, expected_size - offset)
 
-                        def _hash_range(s_off: int = offset, s_len: int = seg_len) -> str:
+                        def _hash_range(
+                            enc: ChaCha20Stream | None = None,
+                            s_off: int = offset,
+                            s_len: int = seg_len,
+                        ) -> str:
                             with fp_lock:
                                 fp.seek(s_off)
                                 h = hashlib.sha256()
@@ -537,11 +623,20 @@ class _DirectHttpTransport:
                                             "local source file truncated during upload",
                                             op="file.put",
                                         )
-                                    h.update(b)
+                                    h.update(enc.update(b) if enc is not None else b)
                                     rem -= len(b)
                                 return h.hexdigest()
 
-                        seg_sha = await asyncio.to_thread(_hash_range)
+                        seg_sha = (
+                            None if self._encrypt else await asyncio.to_thread(_hash_range, None)
+                        )
+
+                        async def _hash_file_seg(
+                            enc: ChaCha20Stream | None,
+                            fn: Callable[[ChaCha20Stream | None], str] = _hash_range,
+                        ) -> str:
+                            return await asyncio.to_thread(fn, enc)
+
                         cur_start = offset
 
                         async def _file_seg_iter(
@@ -575,6 +670,7 @@ class _DirectHttpTransport:
                             cur_start,
                             seg_len,
                             seg_sha,
+                            _hash_file_seg if self._encrypt else None,
                             _file_seg_iter,
                             allow_forward_resync=True,
                             max_total=expected_size,
@@ -610,8 +706,20 @@ class _DirectHttpTransport:
                 while offset < expected_size:
                     seg_len = min(seg_size, expected_size - offset)
                     seg_bytes = raw[offset : offset + seg_len]
-                    seg_sha = sha256_hex(seg_bytes)
+                    seg_sha = None if self._encrypt else sha256_hex(seg_bytes)
                     cur_start = offset
+
+                    async def _hash_bytes_seg(
+                        enc: ChaCha20Stream | None, buf: bytes = seg_bytes
+                    ) -> str:
+                        def _compute() -> str:
+                            h = hashlib.sha256()
+                            for p in range(0, len(buf), 65536):
+                                piece = buf[p : p + 65536]
+                                h.update(enc.update(piece) if enc is not None else piece)
+                            return h.hexdigest()
+
+                        return await asyncio.to_thread(_compute)
 
                     async def _bytes_seg_iter(
                         buf: bytes = seg_bytes, s_off: int = cur_start
@@ -627,6 +735,7 @@ class _DirectHttpTransport:
                         cur_start,
                         seg_len,
                         seg_sha,
+                        _hash_bytes_seg if self._encrypt else None,
                         _bytes_seg_iter,
                         allow_forward_resync=True,
                         max_total=expected_size,
@@ -639,8 +748,20 @@ class _DirectHttpTransport:
 
                 async def _flush_stream_seg(seg_data: bytes) -> None:
                     nonlocal offset
-                    seg_sha = sha256_hex(seg_data)
+                    seg_sha = None if self._encrypt else sha256_hex(seg_data)
                     cur_start = offset
+
+                    async def _hash_mem_seg(
+                        enc: ChaCha20Stream | None, data: bytes = seg_data
+                    ) -> str:
+                        def _compute() -> str:
+                            h = hashlib.sha256()
+                            for p in range(0, len(data), 65536):
+                                piece = data[p : p + 65536]
+                                h.update(enc.update(piece) if enc is not None else piece)
+                            return h.hexdigest()
+
+                        return await asyncio.to_thread(_compute)
 
                     async def _mem_iter(
                         data: bytes = seg_data, s_off: int = cur_start
@@ -654,6 +775,7 @@ class _DirectHttpTransport:
                         cur_start,
                         len(seg_data),
                         seg_sha,
+                        _hash_mem_seg if self._encrypt else None,
                         _mem_iter,
                         allow_forward_resync=False,
                         max_total=total_size,
@@ -762,7 +884,7 @@ class _DirectHttpTransport:
                                 op="file.get",
                             )
                         raw_err = b"".join(err_chunks)
-                        sig_ok, calibrated, _ = self._verify_http_response(
+                        sig_ok, calibrated, _, resp_nonce = self._verify_http_response(
                             resp,
                             "GET",
                             "/v1/file",
@@ -791,8 +913,9 @@ class _DirectHttpTransport:
                                     "range not satisfiable",
                                     op="file.get",
                                 )
+                            plain_err = self._decrypt_resp_body(req_nonce, resp_nonce, raw_err)
                             try:
-                                body = httpx.Response(resp.status_code, content=raw_err).json()
+                                body = json.loads(plain_err.decode("utf-8"))
                                 err = body.get("err") or {}
                                 raise OpsletError(
                                     int(
@@ -820,7 +943,7 @@ class _DirectHttpTransport:
                                 ) from exc
 
                     if not retry_skew:
-                        sig_ok, _, signed_sha = self._verify_http_response(
+                        sig_ok, _, signed_sha, resp_nonce = self._verify_http_response(
                             resp,
                             "GET",
                             "/v1/file",
@@ -834,6 +957,18 @@ class _DirectHttpTransport:
                                 "invalid GET /v1/file response signature",
                                 op="file.get",
                             )
+                        dec_stream: ChaCha20Stream | None = None
+                        if self._encrypt:
+                            if not resp_nonce:
+                                raise OpsletError(
+                                    ErrorCode.UNAUTHORIZED,
+                                    "missing X-Opslet-Nonce in encrypted response",
+                                    op="file.get",
+                                )
+                            dk, dn = derive_http_resp_key(
+                                self._get_token(), "", req_nonce, resp_nonce
+                            )
+                            dec_stream = ChaCha20Stream(dk, dn, 0)
                         cl = resp.headers.get("Content-Length")
                         expected_len = int(cl) if cl and cl.isascii() and cl.isdigit() else None
                         total_size = expected_len
@@ -915,7 +1050,12 @@ class _DirectHttpTransport:
                                         )
                                     if body_hash is not None:
                                         body_hash.update(chunk)
-                                    await asyncio.to_thread(writer.write, chunk)
+                                    out_chunk = (
+                                        dec_stream.update(chunk)
+                                        if dec_stream is not None
+                                        else chunk
+                                    )
+                                    await asyncio.to_thread(writer.write, out_chunk)
                                     received += len(chunk)
                                     await _invoke_progress(
                                         on_progress,

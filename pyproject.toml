@@ -43,8 +43,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+crypto = ["cryptography>=42.0.0"]
 mqtt = ["paho-mqtt>=2.0.0"]
 dev = [
+    "cryptography>=42.0.0",
     "paho-mqtt>=2.0.0",
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",
