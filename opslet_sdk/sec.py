@@ -143,6 +143,7 @@ class HttpVerifyStatus(IntEnum):
     ERR_SKEW = -3
     ERR_REPLAY = -4
     ERR_BODY_HASH = -5
+    ERR_MODE = -6
 
 
 def wall_ms() -> int:
@@ -739,11 +740,13 @@ def verify_http_req(
     if not sk:
         return HttpVerifyStatus.ERR_FORMAT, None
     parsed_sig = parse_auth_sig_ex(hdr_auth)
+    if parsed_sig is None:
+        return HttpVerifyStatus.ERR_FORMAT, None
+    if parsed_sig[0] != bool(expected_encrypt):
+        return HttpVerifyStatus.ERR_MODE, None
     req_ts = parse_u64_strict(hdr_ts)
     if (
-        parsed_sig is None
-        or parsed_sig[0] != bool(expected_encrypt)
-        or req_ts is None
+        req_ts is None
         or hdr_nonce is None
         or not is_lower_hex(hdr_nonce, 32)
         or hdr_content_sha256 is None

@@ -375,6 +375,13 @@ def create_asgi_app(
                     send, 401, ErrorCode.UNAUTHORIZED, emsg, op="sys.auth", req_ctx=req_ctx
                 )
             else:
+                if vstatus == HttpVerifyStatus.ERR_MODE:
+                    _logger.warning(
+                        "reverse HTTP encryption mode mismatch for node %s path=%s expected_encrypt=%s",
+                        node_id,
+                        subpath,
+                        expected_encrypt,
+                    )
                 await _send_error(
                     send, 401, ErrorCode.UNAUTHORIZED, "unauthorized", op="sys.auth"
                 )
@@ -763,6 +770,19 @@ def create_asgi_app(
         tx_aad = f"ws-rev:c2a:{nid}"
         channel_id = f"ws-rev:{nid}"
         sec = SecSession(is_agent=False, encrypt=expected_encrypt)
+        if (
+            len(init_raw) >= SEC_OVERHEAD
+            and init_raw[:2] == SEC_MAGIC
+            and init_raw[2] != sec.expected_ver_alg
+        ):
+            _logger.warning(
+                "reverse WS protocol mode mismatch for node %s got=0x%02x expected=0x%02x",
+                nid,
+                init_raw[2],
+                sec.expected_ver_alg,
+            )
+            await _send_close(4401)
+            return
         hs_res = sec.handle_init(
             sk,
             rx_aad,
@@ -827,6 +847,12 @@ def create_asgi_app(
                     and raw[:2] == SEC_MAGIC
                     and raw[2] != sec.expected_ver_alg
                 ):
+                    _logger.warning(
+                        "reverse WS protocol mode mismatch for node %s got=0x%02x expected=0x%02x",
+                        nid,
+                        raw[2],
+                        sec.expected_ver_alg,
+                    )
                     await _send_close(4401)
                     break
 

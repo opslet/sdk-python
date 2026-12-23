@@ -221,12 +221,25 @@ class DirectClient:
                 rcvd = getattr(exc, "rcvd", None)
                 code = getattr(rcvd, "code", None)
             if code == 4401:
-                raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized") from exc
+                raise OpsletError(
+                    ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)"
+                ) from exc
             raise OpsletError(ErrorCode.UNAUTHORIZED, f"websocket auth failed: {exc}") from exc
-        if not isinstance(resp_msg, (bytes, bytearray)) or not sec.handle_resp(
-            self._token, "ws-dir:a2c", "ws-dir", bytes(resp_msg)
+        if not isinstance(resp_msg, (bytes, bytearray)):
+            raise OpsletError(
+                ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)"
+            )
+        resp_bytes = bytes(resp_msg)
+        if (
+            len(resp_bytes) >= SEC_OVERHEAD
+            and resp_bytes[:2] == SEC_MAGIC
+            and resp_bytes[2] != sec.expected_ver_alg
         ):
-            raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized")
+            raise OpsletError(ErrorCode.UNAUTHORIZED, "encryption mode mismatch")
+        if not sec.handle_resp(self._token, "ws-dir:a2c", "ws-dir", resp_bytes):
+            raise OpsletError(
+                ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)"
+            )
         return sec
 
     async def connect(self, *, force_ws: bool = False) -> None:
@@ -293,7 +306,10 @@ class DirectClient:
                         if status is None:
                             status = getattr(exc, "status_code", None)
                         if status == 401:
-                            raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized") from exc
+                            raise OpsletError(
+                                ErrorCode.UNAUTHORIZED,
+                                "unauthorized (check token and encrypt mode)",
+                            ) from exc
                         raise
                     _logger.debug(
                         "WS auto-connect failed for %s (%s), falling back to HTTP",

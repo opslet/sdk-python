@@ -26,9 +26,11 @@ from .protocol import (
     ProtocolError,
 )
 from .sec import (
+    SEC_MAGIC,
     SEC_OVERHEAD,
     SEC_STATUS_MAX_SIZE,
     SEC_STATUS_MIN_SIZE,
+    SEC_VER_ALG_AEAD,
     RecType,
     SecSession,
     is_valid_ctrl_id,
@@ -52,6 +54,7 @@ _MQTT_PUBLISH_TIMEOUT_SEC = 5.0
 _MAX_NODE_QUEUE_SIZE = 256
 _NODE_WORKER_IDLE_SEC = 60.0
 _MAX_RATE_LIMIT_ENTRIES = 4096
+_STATUS_MODE_MISMATCH_LOG_MS = 60_000
 
 _CTRL_UP = "ctrl_up"
 _STREAM_UP = "stream_up"
@@ -122,6 +125,8 @@ class MqttBridge:
         self._node_sec: dict[str, SecSession] = {}
         self._last_reset_ms: dict[str, int] = {}
         self._last_probe_ms: dict[str, int] = {}
+        self._last_status_mismatch_log_ms: int = 0
+        self._status_mismatch_suppressed: int = 0
         self._probe_tasks: dict[str, asyncio.Task[None]] = {}
         self._delayed_probe_timers: dict[str, asyncio.TimerHandle] = {}
         # Nodes that announced online:true while a liveness probe was already in flight.
@@ -1135,6 +1140,33 @@ class MqttBridge:
         else:
             await self._handle_stream_up(node_id, payload)
 
+    def _log_status_mode_mismatch(self, node_id: str, expected_encrypt: bool) -> None:
+        now = mono_ms()
+        if (
+            self._last_status_mismatch_log_ms == 0
+            or now - self._last_status_mismatch_log_ms >= _STATUS_MODE_MISMATCH_LOG_MS
+        ):
+            _logger.warning(
+                "MQTT status encryption mode mismatch for node %s expected_encrypt=%s suppressed=%d",
+                node_id,
+                expected_encrypt,
+                self._status_mismatch_suppressed,
+            )
+            self._last_status_mismatch_log_ms = now
+            self._status_mismatch_suppressed = 0
+        else:
+            self._status_mismatch_suppressed += 1
+
+    @staticmethod
+    def _looks_like_plain_status_json(payload: bytes) -> bool:
+        if len(payload) < 2 or len(payload) > SEC_STATUS_MAX_SIZE or payload[0] != 0x7B:
+            return False
+        try:
+            parsed = json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        return isinstance(parsed, dict) and isinstance(parsed.get("online"), bool)
+
     async def _handle_status(self, node_id: str, payload: bytes) -> None:
         if len(payload) > _MAX_MQTT_CTRL_BYTES:
             return
@@ -1145,6 +1177,8 @@ class MqttBridge:
             return
         if encrypt:
             if len(payload) < SEC_STATUS_MIN_SIZE or len(payload) > SEC_STATUS_MAX_SIZE:
+                if self._looks_like_plain_status_json(payload):
+                    self._log_status_mode_mismatch(node_id, True)
                 return
             sk = await self.hub.resolve_secret(node_id)
             if not sk:
@@ -1152,6 +1186,8 @@ class MqttBridge:
             status_topic = f"{self.prefix}/{node_id}/status"
             pt = open_mqtt_status(sk, status_topic, payload)
             if pt is None:
+                if self._looks_like_plain_status_json(payload):
+                    self._log_status_mode_mismatch(node_id, True)
                 return
             try:
                 info = json.loads(pt.decode("utf-8"))
@@ -1160,6 +1196,14 @@ class MqttBridge:
             if not isinstance(info, dict) or info.get("node_id") != node_id:
                 return
         else:
+            if (
+                SEC_STATUS_MIN_SIZE <= len(payload) <= SEC_STATUS_MAX_SIZE
+                and payload[:2] == SEC_MAGIC
+                and payload[2] == SEC_VER_ALG_AEAD
+                and payload[3] == RecType.STATUS
+            ):
+                self._log_status_mode_mismatch(node_id, False)
+                return
             try:
                 info = json.loads(payload.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):

@@ -260,7 +260,7 @@ class _DirectHttpTransport:
             if resp.status_code == 401 and sig_ok and calibrated and attempt == 0:
                 continue
             if resp.status_code == 401:
-                raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", op=op)
+                raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)", op=op)
             if not sig_ok:
                 raise OpsletError(
                     ErrorCode.UNAUTHORIZED, "invalid HTTP response signature", op=op
@@ -273,7 +273,7 @@ class _DirectHttpTransport:
                     content=plain_content,
                 )
             return resp
-        raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", op=op)
+        raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)", op=op)
 
     async def fetch_log(self, task_id: str, offset: int, limit: int) -> dict[str, Any]:
         path = f"/v1/tasks/{quote(task_id, safe='')}/log"
@@ -283,7 +283,7 @@ class _DirectHttpTransport:
             env = Envelope.from_json(resp.text)
         except ProtocolError as exc:
             if resp.status_code == 401:
-                raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", op="exec.log") from exc
+                raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)", op="exec.log") from exc
             raise OpsletError(
                 ErrorCode.INTERNAL_ERROR,
                 f"HTTP {resp.status_code}: {resp.text[:200]}",
@@ -332,7 +332,7 @@ class _DirectHttpTransport:
             if resp.status_code == 401 and sig_ok and calibrated and attempt == 0:
                 continue
             if resp.status_code == 401:
-                raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", op=op)
+                raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)", op=op)
             if not sig_ok:
                 raise OpsletError(
                     ErrorCode.UNAUTHORIZED, f"invalid {method} response signature", op=op
@@ -347,7 +347,7 @@ class _DirectHttpTransport:
             except Exception:
                 pass
             return resp.status_code, parsed, plain_text
-        raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", op=op)
+        raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)", op=op)
 
     async def _put_http_segment(
         self,
@@ -411,7 +411,7 @@ class _DirectHttpTransport:
             if resp.status_code == 401 and sig_ok and calibrated and attempt == 0:
                 continue
             if resp.status_code == 401:
-                raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", op="file.put")
+                raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)", op="file.put")
             if not sig_ok:
                 raise OpsletError(
                     ErrorCode.UNAUTHORIZED, "invalid PUT response signature", op="file.put"
@@ -426,7 +426,7 @@ class _DirectHttpTransport:
             except Exception:
                 pass
             return resp.status_code, parsed, plain_text
-        raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", op="file.put")
+        raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)", op="file.put")
 
     async def put_file(
         self,
@@ -897,7 +897,7 @@ class _DirectHttpTransport:
                         else:
                             if resp.status_code == 401:
                                 raise OpsletError(
-                                    ErrorCode.UNAUTHORIZED, "unauthorized", op="file.get"
+                                    ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)", op="file.get"
                                 )
                             if not sig_ok:
                                 raise OpsletError(
@@ -934,7 +934,7 @@ class _DirectHttpTransport:
                             except Exception as exc:
                                 if resp.status_code == 401:
                                     raise OpsletError(
-                                        ErrorCode.UNAUTHORIZED, "unauthorized", op="file.get"
+                                        ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)", op="file.get"
                                     ) from exc
                                 raise OpsletError(
                                     ErrorCode.INTERNAL_ERROR,
@@ -1092,7 +1092,7 @@ class _DirectHttpTransport:
                 ) from exc
             if retry_skew:
                 continue
-        raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized", op="file.get")
+        raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)", op="file.get")
 
     async def get_file(
         self,
