@@ -192,3 +192,79 @@ def test_atomic_file_writer_commit_and_cleanup(tmp_path: Path) -> None:
     assert res.size == len(payload)
     assert dst.read_bytes() == payload
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_direct_client_and_node_handle_reload_contracts() -> None:
+    import asyncio
+    from opslet_sdk import ConsoleHub, DirectClient, ErrorCode, OpsletError
+    from opslet_sdk.console import NodeHandle, _NodeSession
+
+    async def _run() -> None:
+        client = DirectClient("http://127.0.0.1:18380", "tok")
+        for bad in (-1, 3601, True, False, 1.5):
+            with pytest.raises(OpsletError) as ei:
+                await client.reload(confirm_timeout_sec=bad)  # type: ignore[arg-type]
+            assert ei.value.code == ErrorCode.BAD_REQUEST
+
+        dc_calls: list[tuple[str, dict[str, object] | None, float | None]] = []
+
+        async def _fake_dc_rpc(op: str, data: dict[str, object] | None = None, *, timeout: float | None = None):
+            dc_calls.append((op, data, timeout))
+            if op == "sys.reload":
+                assert data is not None
+                return {
+                    "ok": True,
+                    "reloading": True,
+                    "config_path": "/etc/opslet.conf",
+                    "confirm_timeout_sec": data["confirm_timeout_sec"],
+                    "forced": data["force"],
+                    "active_tasks": 0,
+                    "active_xfers": 0,
+                }
+            return {"ok": True, "confirmed": True, "reload_count": 3}
+
+        client.rpc = _fake_dc_rpc  # type: ignore[method-assign]
+        r_def = await client.reload()
+        assert dc_calls[0] == ("sys.reload", {"force": False, "confirm_timeout_sec": 60}, None)
+        assert r_def["confirm_timeout_sec"] == 60
+
+        r_zero = await client.reload(force=True, confirm_timeout_sec=0, timeout=5.0)
+        assert dc_calls[1] == ("sys.reload", {"force": True, "confirm_timeout_sec": 0}, 5.0)
+        assert r_zero["forced"] is True and r_zero["confirm_timeout_sec"] == 0
+
+        r_max = await client.reload(confirm_timeout_sec=3600)
+        assert r_max["confirm_timeout_sec"] == 3600
+
+        r_conf = await client.confirm_reload(timeout=4.0)
+        assert dc_calls[3] == ("sys.reload.confirm", {}, 4.0)
+        assert r_conf == {"ok": True, "confirmed": True, "reload_count": 3}
+
+        hub = ConsoleHub(token="tok")
+        try:
+            sess = _NodeSession(hub, "n1", "ws")
+            node = NodeHandle(hub, sess)
+            for bad in (-1, 3601, True, False, 1.5):
+                with pytest.raises(OpsletError) as ei2:
+                    await node.reload(confirm_timeout_sec=bad)  # type: ignore[arg-type]
+                assert ei2.value.code == ErrorCode.BAD_REQUEST
+
+            nh_calls: list[tuple[str, dict[str, object] | None, float | None]] = []
+
+            async def _fake_nh_rpc(op: str, data: dict[str, object] | None = None, *, timeout: float | None = None):
+                nh_calls.append((op, data, timeout))
+                if op == "sys.reload":
+                    return {"ok": True, "reloading": True, "config_path": "", "confirm_timeout_sec": 15}
+                return {"ok": True, "confirmed": True, "reload_count": 1}
+
+            node.rpc = _fake_nh_rpc  # type: ignore[method-assign]
+            nh_r = await node.reload(force=True, confirm_timeout_sec=15, timeout=6.0)
+            assert nh_calls[0] == ("sys.reload", {"force": True, "confirm_timeout_sec": 15}, 6.0)
+            assert nh_r["reloading"] is True
+
+            nh_c = await node.confirm_reload(timeout=3.0)
+            assert nh_calls[1] == ("sys.reload.confirm", {}, 3.0)
+            assert nh_c == {"ok": True, "confirmed": True, "reload_count": 1}
+        finally:
+            await hub.close()
+
+    asyncio.run(_run())

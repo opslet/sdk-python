@@ -304,6 +304,37 @@ class NodeHandle:
     async def ping(self) -> dict[str, Any]:
         return await self.rpc("sys.ping", {})
 
+    async def reload(
+        self,
+        *,
+        force: bool = False,
+        confirm_timeout_sec: int = 60,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        if (
+            isinstance(confirm_timeout_sec, bool)
+            or not isinstance(confirm_timeout_sec, int)
+            or confirm_timeout_sec < 0
+            or confirm_timeout_sec > 3600
+        ):
+            raise OpsletError(
+                ErrorCode.BAD_REQUEST,
+                "confirm_timeout_sec must be an integer in 0..3600",
+                op="sys.reload",
+            )
+        return await self.rpc(
+            "sys.reload",
+            {"force": bool(force), "confirm_timeout_sec": confirm_timeout_sec},
+            timeout=timeout,
+        )
+
+    async def confirm_reload(
+        self,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        return await self.rpc("sys.reload.confirm", {}, timeout=timeout)
+
     async def exec_log(
         self,
         task_id: str,
