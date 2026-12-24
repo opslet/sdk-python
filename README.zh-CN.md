@@ -20,18 +20,22 @@
 
 ## 环境要求
 
-- **opslet 协议**：线协议 v1（`PROTO_VER = 1`，兼容 `opslet >= 0.1.0`）
+- **opslet 协议**：线协议 v1（`PROTO_VER = 1`，基础明文能力兼容 `opslet >= 0.1.0`，可选端到端载荷加密需要 `opslet >= 0.4.0` 并安装 `opslet-sdk[crypto]`）
 - **Python**：`>= 3.10`
 - **必选依赖**：`httpx>=0.27.0`、`websockets>=12.0`
 - **可选依赖**：
+  - `crypto`：`cryptography>=42.0.0`（仅启用可选载荷加密时需要）
   - `mqtt`：`paho-mqtt>=2.0.0`（仅使用 `MqttBridge` 时需要）
-  - `dev`：`paho-mqtt`、`pytest`、`pytest-asyncio`、`uvicorn[standard]`
+  - `dev`：`cryptography`、`paho-mqtt`、`pytest`、`pytest-asyncio`、`uvicorn[standard]`
 
 ## 安装
 
 ```bash
 # 基础安装（正向直连 + 反向 HTTP/WS）
 pip install opslet-sdk
+
+# 启用可选端到端载荷加密支持
+pip install "opslet-sdk[crypto]"
 
 # 启用 MQTT 桥接支持
 pip install "opslet-sdk[mqtt]"

@@ -20,18 +20,22 @@ Official Python `asyncio` client and Control Hub SDK for `opslet`, encapsulating
 
 ## Requirements
 
-- **opslet protocol**: wire protocol v1 (`PROTO_VER = 1`, compatible with `opslet >= 0.1.0`)
+- **opslet protocol**: wire protocol v1 (`PROTO_VER = 1`, compatible with `opslet >= 0.1.0`; optional end-to-end payload encryption requires `opslet >= 0.4.0` and `opslet-sdk[crypto]`)
 - **Python**: `>= 3.10`
 - **Required dependencies**: `httpx>=0.27.0`, `websockets>=12.0`
 - **Optional dependencies**:
+  - `crypto`: `cryptography>=42.0.0` (required only when enabling optional payload encryption)
   - `mqtt`: `paho-mqtt>=2.0.0` (required only when using `MqttBridge`)
-  - `dev`: `paho-mqtt`, `pytest`, `pytest-asyncio`, `uvicorn[standard]`
+  - `dev`: `cryptography`, `paho-mqtt`, `pytest`, `pytest-asyncio`, `uvicorn[standard]`
 
 ## Installation
 
 ```bash
 # Base installation (direct connection + reverse HTTP/WS)
 pip install opslet-sdk
+
+# Enable optional end-to-end payload encryption
+pip install "opslet-sdk[crypto]"
 
 # Enable MQTT bridge support
 pip install "opslet-sdk[mqtt]"
