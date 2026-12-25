@@ -20,7 +20,7 @@ Official Python `asyncio` client and Control Hub SDK for `opslet`, encapsulating
 
 ## Requirements
 
-- **opslet protocol**: wire protocol v1 (`PROTO_VER = 1`, compatible with `opslet >= 0.1.0`; optional end-to-end payload encryption requires `opslet >= 0.4.0` and `opslet-sdk[crypto]`)
+- **opslet protocol**: wire protocol v1 (`PROTO_VER = 1`, compatible with `opslet >= 0.1.0`; optional end-to-end payload encryption requires `opslet >= 0.4.0` and `opslet-sdk[crypto]`; `reload`, `confirm_reload`, and `restart` require `opslet >= 0.5.0`)
 - **Python**: `>= 3.10`
 - **Required dependencies**: `httpx>=0.27.0`, `websockets>=12.0`
 - **Optional dependencies**:

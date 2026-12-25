@@ -20,7 +20,7 @@
 
 ## 环境要求
 
-- **opslet 协议**：线协议 v1（`PROTO_VER = 1`，基础明文能力兼容 `opslet >= 0.1.0`，可选端到端载荷加密需要 `opslet >= 0.4.0` 并安装 `opslet-sdk[crypto]`）
+- **opslet 协议**：线协议 v1（`PROTO_VER = 1`，基础明文能力兼容 `opslet >= 0.1.0`，可选端到端载荷加密需要 `opslet >= 0.4.0` 并安装 `opslet-sdk[crypto]`，`reload`、`confirm_reload` 与 `restart` 需要 `opslet >= 0.5.0`）
 - **Python**：`>= 3.10`
 - **必选依赖**：`httpx>=0.27.0`、`websockets>=12.0`
 - **可选依赖**：
