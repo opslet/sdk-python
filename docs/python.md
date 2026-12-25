@@ -140,6 +140,7 @@ asyncio.run(main())
 | `await ping() -> dict[str, Any]` | Invokes `sys.ping` to check connectivity and status |
 | `await reload(*, force=False, confirm_timeout_sec=60, timeout=None) -> dict[str, Any]` | Invokes `sys.reload` (`confirm_timeout_sec` in `0..3600`, `0` disables auto-rollback; also on `NodeHandle`) |
 | `await confirm_reload(*, timeout=None) -> dict[str, Any]` | Invokes `sys.reload.confirm` to confirm a pending reload and cancel auto-rollback (also on `NodeHandle`) |
+| `await restart(*, force=False, timeout=None) -> dict[str, Any]` | Invokes `sys.restart` to run preflight checks and restart the remote agent process (also on `NodeHandle`) |
 | `await rpc(op, data=None, *, timeout=None, on_reply=None) -> dict[str, Any]` | Sends a generic control-plane RPC (signed `POST /v1/rpc` over HTTP; binary `DATA_CTRL` secure record over WS) |
 | `await exec_log(task_id, *, offset=0, limit=32768) -> dict[str, Any]` | Fetches a task's combined log buffer (`GET /v1/tasks/{task_id}/log` over HTTP; `exec.log` RPC over WS) |
 | `await exec(cmd=None, *, script=None, shell=None, cwd=None, env=None, stdin=None, stdin_eof=True, timeout_ms=None, on_stdout=None, on_stderr=None, capture_output=True, max_output_bytes=None) -> ExecResult` | Runs a command or script and waits for completion. Uses synchronous `exec.run` (`stream=False`) in HTTP mode when no output callbacks are passed; otherwise equivalent to `spawn(...)` + `await task.wait()` |
@@ -215,7 +216,7 @@ ConsoleHub(
 
 Properties: `node_id: str`, `transport_type: Literal["http", "ws", "mqtt"]`, `online: bool`, `last_seen_ms: int`, `metadata: dict[str, Any]` (shallow copy).
 
-Methods mirror `DirectClient`: `rpc`, `info`, `ping`, `reload`, `confirm_reload`, `exec_log`, `exec`, `spawn`, `put_file`, `get_file`:
+Methods mirror `DirectClient`: `rpc`, `info`, `ping`, `reload`, `confirm_reload`, `restart`, `exec_log`, `exec`, `spawn`, `put_file`, `get_file`:
 
 - `exec(...)` on `ConsoleHub` always uses `spawn(...)` + `wait()` (streaming execution).
 - Over reverse HTTP, `put_file` records the local file size and `mtime` (streams or async iterables are staged into a temporary file automatically), notifies the agent via `file.put.init`, stages the file so the agent can pull and verify segments via `GET {prefix}/file/{xfer_id}` (supporting `Range`), and awaits the `file.done` event.

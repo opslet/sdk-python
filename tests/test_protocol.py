@@ -268,3 +268,65 @@ def test_direct_client_and_node_handle_reload_contracts() -> None:
             await hub.close()
 
     asyncio.run(_run())
+
+
+def test_restart_rpc_contract() -> None:
+    import asyncio
+    from opslet_sdk.client import DirectClient
+    from opslet_sdk.console import ConsoleHub, NodeHandle, _NodeSession
+
+    async def _run() -> None:
+        client = DirectClient("http://127.0.0.1:18380", "tok")
+        dc_calls: list[tuple[str, dict[str, object] | None, float | None]] = []
+
+        async def _fake_dc_rpc(
+            op: str, data: dict[str, object] | None = None, *, timeout: float | None = None
+        ):
+            dc_calls.append((op, data, timeout))
+            return {
+                "ok": True,
+                "restarting": True,
+                "mode": "execv",
+                "executable": "/usr/local/bin/opslet",
+                "forced": bool(data and data.get("force")),
+                "active_tasks": 0,
+                "active_xfers": 0,
+            }
+
+        client.rpc = _fake_dc_rpc  # type: ignore[method-assign]
+        r1 = await client.restart()
+        assert dc_calls[0] == ("sys.restart", {"force": False}, None)
+        assert r1["restarting"] is True and r1["mode"] == "execv"
+
+        r2 = await client.restart(force=True, timeout=25.0)
+        assert dc_calls[1] == ("sys.restart", {"force": True}, 25.0)
+        assert r2["forced"] is True
+
+        hub = ConsoleHub(token="tok")
+        try:
+            sess = _NodeSession(hub, "n1", "ws")
+            node = NodeHandle(hub, sess)
+            nh_calls: list[tuple[str, dict[str, object] | None, float | None]] = []
+
+            async def _fake_nh_rpc(
+                op: str, data: dict[str, object] | None = None, *, timeout: float | None = None
+            ):
+                nh_calls.append((op, data, timeout))
+                return {
+                    "ok": True,
+                    "restarting": True,
+                    "mode": "win_service",
+                    "executable": "opslet.exe",
+                    "forced": bool(data and data.get("force")),
+                    "active_tasks": 0,
+                    "active_xfers": 0,
+                }
+
+            node.rpc = _fake_nh_rpc  # type: ignore[method-assign]
+            nh_r = await node.restart(force=True, timeout=20.0)
+            assert nh_calls[0] == ("sys.restart", {"force": True}, 20.0)
+            assert nh_r["mode"] == "win_service"
+        finally:
+            await hub.close()
+
+    asyncio.run(_run())

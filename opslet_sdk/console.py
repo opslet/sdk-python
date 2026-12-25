@@ -335,6 +335,14 @@ class NodeHandle:
     ) -> dict[str, Any]:
         return await self.rpc("sys.reload.confirm", {}, timeout=timeout)
 
+    async def restart(
+        self,
+        *,
+        force: bool = False,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        return await self.rpc("sys.restart", {"force": bool(force)}, timeout=timeout)
+
     async def exec_log(
         self,
         task_id: str,

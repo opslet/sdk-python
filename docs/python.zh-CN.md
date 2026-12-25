@@ -140,6 +140,7 @@ asyncio.run(main())
 | `await ping() -> dict[str, Any]` | 调用 `sys.ping` 检测连通性与状态 |
 | `await reload(*, force=False, confirm_timeout_sec=60, timeout=None) -> dict[str, Any]` | 调用 `sys.reload`（`confirm_timeout_sec` 范围 `0..3600`，`0` 关闭自动回滚；`NodeHandle` 同名支持） |
 | `await confirm_reload(*, timeout=None) -> dict[str, Any]` | 调用 `sys.reload.confirm` 显式确认待确认重载并取消回滚（`NodeHandle` 同名支持） |
+| `await restart(*, force=False, timeout=None) -> dict[str, Any]` | 调用 `sys.restart` 在预检通过后远程重启受控端进程（`NodeHandle` 同名支持） |
 | `await rpc(op, data=None, *, timeout=None, on_reply=None) -> dict[str, Any]` | 发送通用控制面 RPC（HTTP 走签名 `POST /v1/rpc`，WS 走 Binary `DATA_CTRL` 安全记录） |
 | `await exec_log(task_id, *, offset=0, limit=32768) -> dict[str, Any]` | 拉取任务合并日志缓冲（HTTP 走 `GET /v1/tasks/{task_id}/log`，WS 走 `exec.log` RPC） |
 | `await exec(cmd=None, *, script=None, shell=None, cwd=None, env=None, stdin=None, stdin_eof=True, timeout_ms=None, on_stdout=None, on_stderr=None, capture_output=True, max_output_bytes=None) -> ExecResult` | 执行命令或脚本并等待结束。在 HTTP 模式且未传输出回调时走同步 `exec.run`（`stream=False`）；否则等价于 `spawn(...)` + `await task.wait()` |
@@ -215,7 +216,7 @@ ConsoleHub(
 
 属性：`node_id: str`、`transport_type: Literal["http", "ws", "mqtt"]`、`online: bool`、`last_seen_ms: int`、`metadata: dict[str, Any]`（浅拷贝）。
 
-方法与 `DirectClient` 保持对称：`rpc`、`info`、`ping`、`reload`、`confirm_reload`、`exec_log`、`exec`、`spawn`、`put_file`、`get_file`：
+方法与 `DirectClient` 保持对称：`rpc`、`info`、`ping`、`reload`、`confirm_reload`、`restart`、`exec_log`、`exec`、`spawn`、`put_file`、`get_file`：
 
 - `exec(...)` 在 `ConsoleHub` 上统一走 `spawn(...)` + `wait()`（流式执行）。
 - 反向 HTTP 下 `put_file` 会记录本地文件大小与 `mtime`（流或异步迭代器会自动暂存到临时文件），通过 `file.put.init` 通知受控端，并将文件暂存供受控端通过 `GET {prefix}/file/{xfer_id}`（支持 `Range`）按段拉取与校验，等待 `file.done` 事件完成。
