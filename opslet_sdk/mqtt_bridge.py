@@ -52,7 +52,6 @@ _LIVENESS_PROBE_TIMEOUT_SEC = 5.0
 _AUTH_RESET_MIN_INTERVAL_MS = 1_000
 _MQTT_PUBLISH_TIMEOUT_SEC = 5.0
 _MAX_NODE_QUEUE_SIZE = 256
-_NODE_WORKER_IDLE_SEC = 60.0
 _MAX_RATE_LIMIT_ENTRIES = 4096
 _STATUS_MODE_MISMATCH_LOG_MS = 60_000
 
@@ -113,6 +112,7 @@ class MqttBridge:
         )
 
         self._client: Any = None
+        self._started: bool = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stopping: bool = False
         self._node_queues: dict[str, asyncio.Queue[tuple[str, str, bytes] | None]] = {}
@@ -197,16 +197,31 @@ class MqttBridge:
     # ------------------------------------------------------------------
 
     def _parse_broker(self) -> tuple[str, int, bool, str, str, str | None, str | None]:
+        if not isinstance(self.broker_url, str) or not self.broker_url.strip():
+            raise ValueError("invalid MQTT broker URL: must be a non-empty URL with scheme and host")
         parsed = urlsplit(self.broker_url)
-        scheme = (parsed.scheme or "mqtt").lower()
+        if not parsed.scheme:
+            raise ValueError("invalid MQTT broker URL: missing scheme")
+        scheme = parsed.scheme.lower()
         if scheme not in ("mqtt", "tcp", "mqtts", "ssl", "tls", "tcps", "ws", "wss"):
             raise ValueError(f"unsupported MQTT broker scheme: {scheme}")
+        host = parsed.hostname
+        if not host:
+            raise ValueError("invalid MQTT broker URL: missing hostname")
         is_ws = scheme in ("ws", "wss")
         transport = "websockets" if is_ws else "tcp"
         use_tls = scheme in ("mqtts", "ssl", "tls", "tcps", "wss")
-        host = parsed.hostname or "127.0.0.1"
         default_port = (443 if use_tls else 80) if is_ws else (8883 if use_tls else 1883)
-        port = parsed.port or default_port
+        try:
+            raw_port = parsed.port
+        except ValueError:
+            raise ValueError("invalid MQTT broker port") from None
+        if raw_port is not None:
+            if raw_port <= 0 or raw_port > 65535:
+                raise ValueError("invalid MQTT broker port")
+            port = raw_port
+        else:
+            port = default_port
         ws_path = parsed.path or "/mqtt"
         if parsed.query:
             ws_path = f"{ws_path}?{parsed.query}"
@@ -687,7 +702,10 @@ class MqttBridge:
     # ------------------------------------------------------------------
 
     async def start(self, *, connect_timeout: float = 10.0) -> None:
-        if self._client is not None:
+        if self._started and self._client is not None:
+            return
+        if self._connect_future is not None:
+            await asyncio.wait_for(asyncio.shield(self._connect_future), timeout=connect_timeout)
             return
         try:
             import paho.mqtt.client as mqtt  # type: ignore[import-untyped]
@@ -696,11 +714,15 @@ class MqttBridge:
                 "paho-mqtt is required for MqttBridge; install with 'opslet-sdk[mqtt]'"
             ) from exc
 
+        host, port, use_tls, transport, ws_path, url_user, url_pass = self._parse_broker()
+
         loop = asyncio.get_running_loop()
         connect_fut: asyncio.Future[None] = loop.create_future()
         connect_fut.add_done_callback(_consume_future_exc)
+        client: Any = None
         try:
             self._stopping = False
+            self._started = False
             self._loop = loop
             self._connect_future = connect_fut
             pending_sub_mid: int | None = None
@@ -711,16 +733,21 @@ class MqttBridge:
             ]
 
             def _resolve_connect() -> None:
+                if self._client is not client or self._stopping:
+                    return
+                self._started = True
                 if not connect_fut.done():
                     connect_fut.set_result(None)
 
             def _reject_connect(exc: Exception) -> None:
+                if self._client is not client:
+                    return
                 if not connect_fut.done():
                     connect_fut.set_exception(exc)
 
             def _fail_reconnect_sub(cl: Any) -> None:
                 try:
-                    loop.call_soon_threadsafe(self._on_broker_disconnect)
+                    loop.call_soon_threadsafe(self._on_broker_disconnect, cl)
                 except RuntimeError:
                     pass
                 sock = cl.socket() if hasattr(cl, "socket") else None
@@ -798,6 +825,8 @@ class MqttBridge:
                     pass
 
             def _resolve_publish(mid: int, failed: bool = False) -> None:
+                if self._client is not client:
+                    return
                 fut = self._pending_publishes.pop(mid, None)
                 if fut is None or fut.done():
                     return
@@ -814,13 +843,11 @@ class MqttBridge:
                 except RuntimeError:
                     pass
 
-            def _handle_disconnect() -> None:
+            def _handle_disconnect(cl: Any) -> None:
                 try:
-                    loop.call_soon_threadsafe(self._on_broker_disconnect)
+                    loop.call_soon_threadsafe(self._on_broker_disconnect, cl)
                 except RuntimeError:
                     pass
-
-            host, port, use_tls, transport, ws_path, url_user, url_pass = self._parse_broker()
 
             if hasattr(mqtt, "CallbackAPIVersion"):
                 client = mqtt.Client(
@@ -852,7 +879,7 @@ class MqttBridge:
                     _handle_publish(int(mid), failed)
 
                 def _on_disconnect(cl: Any, userdata: Any, flags: Any, reason_code: Any, props: Any = None) -> None:
-                    _handle_disconnect()
+                    _handle_disconnect(cl)
             else:
                 client = mqtt.Client(
                     client_id=self.client_id,
@@ -873,13 +900,13 @@ class MqttBridge:
                     _handle_publish(int(mid), False)
 
                 def _on_disconnect(cl: Any, userdata: Any, rc: Any) -> None:  # type: ignore[misc]
-                    _handle_disconnect()
+                    _handle_disconnect(cl)
 
             def _on_message(cl: Any, userdata: Any, msg: Any) -> None:
                 if self._loop is not None:
                     try:
                         loop.call_soon_threadsafe(
-                            self._enqueue_node_message, str(msg.topic), bytes(msg.payload)
+                            self._enqueue_node_message, str(msg.topic), bytes(msg.payload), cl
                         )
                     except RuntimeError:
                         pass
@@ -911,9 +938,21 @@ class MqttBridge:
             client.connect_async(host, port, keepalive=self.keepalive)
             client.loop_start()
 
-            await asyncio.wait_for(connect_fut, timeout=connect_timeout)
-        except BaseException:
-            await self.stop()
+            await asyncio.wait_for(asyncio.shield(connect_fut), timeout=connect_timeout)
+        except BaseException as exc:
+            if isinstance(exc, asyncio.TimeoutError) and not connect_fut.done():
+                connect_fut.set_exception(exc)
+            if client is not None and self._client is client:
+                await self.stop()
+            elif self._connect_future is connect_fut:
+                if not connect_fut.done():
+                    connect_fut.set_exception(
+                        exc
+                        if isinstance(exc, Exception)
+                        else OpsletError(ErrorCode.INTERNAL_ERROR, "MQTT bridge stopped")
+                    )
+                self._connect_future = None
+                self._loop = None
             raise
         finally:
             if self._connect_future is connect_fut:
@@ -939,6 +978,7 @@ class MqttBridge:
 
     async def stop(self) -> None:
         self._stopping = True
+        self._started = False
         self._connection_epoch += 1
         if self._connect_future is not None:
             if not self._connect_future.done():
@@ -951,6 +991,11 @@ class MqttBridge:
         self._cancel_all_delayed_probes()
         self._pending_reactivation.clear()
         self._fail_pending_publishes("MQTT bridge stopped")
+        for node_id in list(self._registered_nodes | self._pending_offline_nodes):
+            try:
+                self.hub.reset_mqtt_node_session(node_id, "MQTT bridge stopped")
+            except Exception:
+                pass
         if self._client is not None:
             client = self._client
             self._client = None
@@ -966,6 +1011,8 @@ class MqttBridge:
         if activations:
             await asyncio.gather(*activations, return_exceptions=True)
 
+        if self._client is not None or self._connect_future is not None:
+            return
         workers = list(self._node_workers.values())
         for nid, q in list(self._node_queues.items()):
             try:
@@ -976,6 +1023,8 @@ class MqttBridge:
                     w.cancel()
         if workers:
             await asyncio.gather(*workers, return_exceptions=True)
+        if self._client is not None or self._connect_future is not None:
+            return
         self._node_queues.clear()
         self._node_workers.clear()
 
@@ -984,6 +1033,8 @@ class MqttBridge:
                 t.cancel()
         if self._disconnect_tasks:
             await asyncio.gather(*list(self._disconnect_tasks), return_exceptions=True)
+        if self._client is not None or self._connect_future is not None:
+            return
         self._disconnect_tasks.clear()
 
         for t in list(self._probe_tasks.values()):
@@ -991,6 +1042,8 @@ class MqttBridge:
                 t.cancel()
         if self._probe_tasks:
             await asyncio.gather(*list(self._probe_tasks.values()), return_exceptions=True)
+        if self._client is not None or self._connect_future is not None:
+            return
         self._probe_tasks.clear()
         self._cancel_all_delayed_probes()
         self._online_during_probe.clear()
@@ -1019,8 +1072,10 @@ class MqttBridge:
     # Inbound dispatch
     # ------------------------------------------------------------------
 
-    def _on_broker_disconnect(self) -> None:
+    def _on_broker_disconnect(self, client: Any = None) -> None:
         if self._stopping:
+            return
+        if client is not None and self._client is not client:
             return
         epoch = self._connection_epoch + 1
         self._connection_epoch = epoch
@@ -1045,8 +1100,14 @@ class MqttBridge:
         self._node_sec.clear()
         self._last_reset_ms.clear()
         self._last_probe_ms.clear()
-        self._pending_offline_nodes.update(self._registered_nodes)
+        nodes_to_reset = list(self._registered_nodes)
+        self._pending_offline_nodes.update(nodes_to_reset)
         self._registered_nodes.clear()
+        for nid in nodes_to_reset:
+            try:
+                self.hub.reset_mqtt_node_session(nid, "MQTT broker disconnected")
+            except Exception:
+                pass
         if not self._pending_offline_nodes and not old_tasks:
             return
 
@@ -1071,8 +1132,10 @@ class MqttBridge:
         self._disconnect_tasks.add(task)
         task.add_done_callback(self._disconnect_tasks.discard)
 
-    def _enqueue_node_message(self, topic: str, payload: bytes) -> None:
+    def _enqueue_node_message(self, topic: str, payload: bytes, client: Any = None) -> None:
         if self._stopping:
+            return
+        if client is not None and self._client is not client:
             return
         parsed = self._parse_topic(topic)
         if parsed is None:
@@ -1105,12 +1168,7 @@ class MqttBridge:
                 try:
                     item = q.get_nowait()
                 except asyncio.QueueEmpty:
-                    try:
-                        item = await asyncio.wait_for(q.get(), timeout=_NODE_WORKER_IDLE_SEC)
-                    except asyncio.TimeoutError:
-                        if q.empty():
-                            break
-                        continue
+                    break
                 if item is None:
                     break
                 _topic, kind, payload = item

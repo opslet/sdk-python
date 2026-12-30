@@ -14,7 +14,7 @@ from typing import Any
 import paho.mqtt.client as mqtt
 import pytest
 
-from opslet_sdk import ConsoleHub, Envelope, MqttBridge, sec
+from opslet_sdk import ConsoleHub, Envelope, MqttBridge, OpsletError, sec
 from opslet_sdk.sec import RecType, SecSession, peek_record
 
 from mini_mqtt_broker import MiniMqttBroker
@@ -453,4 +453,294 @@ async def test_auth_reset_during_sys_info_recovers_and_failed_recovery_marks_off
         except Exception:
             pass
         await agent.stop()
+        await broker.stop()
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "",
+        "   ",
+        "broker.example.com",
+        "//broker.example.com:1883",
+        "mqtt://",
+        "mqtt://:1883",
+        "mqtt:///mqtt",
+        "mqtt://user:supersecret@",
+        "mqtt://user:supersecret",
+        "mqtt:127.0.0.1:1883",
+        "http://127.0.0.1:1883",
+        "mqtt://127.0.0.1:0",
+        "mqtt://host:70000",
+        "mqtt://host:abc",
+    ],
+)
+async def test_parse_broker_rejects_invalid_urls(bad_url: str) -> None:
+    hub = ConsoleHub(token=TOKEN)
+    bridge = MqttBridge(hub, bad_url)
+    with pytest.raises(ValueError) as exc_info:
+        bridge._parse_broker()
+    msg = str(exc_info.value)
+    assert "supersecret" not in msg
+    assert "abc" not in msg
+    assert "70000" not in msg
+
+    with pytest.raises(ValueError) as start_exc:
+        await bridge.start(connect_timeout=1.0)
+    start_msg = str(start_exc.value)
+    assert "supersecret" not in start_msg
+    assert "abc" not in start_msg
+    assert "70000" not in start_msg
+
+
+def test_parse_broker_accepts_valid_urls() -> None:
+    hub = ConsoleHub(token=TOKEN)
+    assert MqttBridge(hub, "mqtt://127.0.0.1")._parse_broker() == (
+        "127.0.0.1",
+        1883,
+        False,
+        "tcp",
+        "/mqtt",
+        None,
+        None,
+    )
+    assert MqttBridge(hub, "mqtts://user:pass@broker.example.com:8884")._parse_broker() == (
+        "broker.example.com",
+        8884,
+        True,
+        "tcp",
+        "/mqtt",
+        "user",
+        "pass",
+    )
+    assert MqttBridge(hub, "wss://broker.example.com/ws?token=1")._parse_broker() == (
+        "broker.example.com",
+        443,
+        True,
+        "websockets",
+        "/ws?token=1",
+        None,
+        None,
+    )
+    assert MqttBridge(hub, "mqtt://[::1]:1883")._parse_broker()[:2] == ("::1", 1883)
+
+
+async def test_concurrent_start_waits_for_subscribe_and_stop_restart_safe() -> None:
+    broker = MiniMqttBroker()
+    port = await broker.start()
+    url = f"mqtt://127.0.0.1:{port}"
+    agent = FakeAgent()
+    hub = ConsoleHub(token=TOKEN)
+    bridge = MqttBridge(
+        hub,
+        url,
+        prefix=PREFIX,
+        client_id="py-bridge-conc-1",
+        controller_id="c-pyconc1",
+    )
+    try:
+        await agent.start("127.0.0.1", port)
+        agent.publish_status(True, retain=True)
+
+        # 1. Second start() while first start() is waiting for SUBACK must NOT return early.
+        broker.set_hold_suback(True)
+        t1 = asyncio.create_task(bridge.start(connect_timeout=5.0))
+        await _wait_for(lambda: any(cid == "py-bridge-conc-1" for cid, _ in broker.subscribes))
+        t2 = asyncio.create_task(bridge.start(connect_timeout=5.0))
+
+        await asyncio.sleep(0.08)
+        assert not t1.done()
+        assert not t2.done()
+        assert broker.connects.count("py-bridge-conc-1") == 1
+
+        broker.set_hold_suback(False)
+        await asyncio.gather(t1, t2)
+        assert broker.connects.count("py-bridge-conc-1") == 1
+
+        await bridge.stop()
+
+        # 2. stop() during in-flight start() aborts immediately and restarting is not killed by old start().
+        broker.set_hold_connack(True)
+        t_abort = asyncio.create_task(bridge.start(connect_timeout=0.35))
+        connects_before = broker.connects.count("py-bridge-conc-1")
+        await _wait_for(lambda: broker.connects.count("py-bridge-conc-1") > connects_before)
+
+        await bridge.stop()
+        with pytest.raises(OpsletError, match="MQTT bridge stopped"):
+            await t_abort
+
+        broker.set_hold_connack(False)
+        await bridge.start(connect_timeout=5.0)
+        await asyncio.sleep(0.45)
+
+        node = await hub.wait_for_node(NODE_ID, timeout=5.0)
+        assert (await node.rpc("sys.ping", {}))["active_tasks"] == 0
+    finally:
+        broker.set_hold_connack(False)
+        broker.set_hold_suback(False)
+        try:
+            await bridge.stop()
+        except Exception:
+            pass
+        try:
+            await hub.close()
+        except Exception:
+            pass
+        await agent.stop()
+        await broker.stop()
+
+
+async def test_broker_disconnect_fails_stale_inflight_rpc_immediately() -> None:
+    broker = MiniMqttBroker()
+    port = await broker.start()
+    url = f"mqtt://127.0.0.1:{port}"
+    agent = FakeAgent()
+    hub = ConsoleHub(token=TOKEN)
+    bridge = MqttBridge(
+        hub,
+        url,
+        prefix=PREFIX,
+        client_id="py-bridge-reconn-1",
+        controller_id="c-pyreconn1",
+    )
+    try:
+        await agent.start("127.0.0.1", port)
+        await bridge.start(connect_timeout=5.0)
+        agent.publish_status(True, retain=True)
+
+        node = await hub.wait_for_node(NODE_ID, timeout=5.0)
+
+        # Start an RPC that hangs on the old MQTT session.
+        agent.drop_pings = True
+        pings_before = agent.ping_count
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        rpc_task = asyncio.create_task(node.rpc("sys.ping", {}, timeout=10.0))
+        await _wait_for(lambda: agent.ping_count > pings_before, timeout=3.0, interval=0.02)
+
+        # Abruptly drop the bridge's broker socket: stale RPC must fail immediately.
+        agent.drop_pings = False
+        inits_before = agent.auth_inits.get("c-pyreconn1", 0)
+        info_before = agent.info_counts.get("c-pyreconn1", 0)
+        assert broker.drop_client("py-bridge-reconn-1") == 1
+
+        with pytest.raises(OpsletError, match="MQTT broker disconnected"):
+            await rpc_task
+        assert (loop.time() - started_at) < 3.0
+
+        # Wait for automatic reconnect + re-handshake and verify fresh RPC succeeds.
+        await _wait_for(
+            lambda: (
+                agent.auth_inits.get("c-pyreconn1", 0) > inits_before
+                and agent.info_counts.get("c-pyreconn1", 0) > info_before
+                and hub.get_node(NODE_ID).online is True
+            ),
+            timeout=6.0,
+            interval=0.05,
+        )
+        assert (await node.rpc("sys.ping", {}, timeout=5.0))["active_tasks"] == 0
+    finally:
+        try:
+            await bridge.stop()
+        except Exception:
+            pass
+        try:
+            await hub.close()
+        except Exception:
+            pass
+        await agent.stop()
+        await broker.stop()
+
+
+async def test_concurrent_start_secondary_cancel_does_not_abort_primary() -> None:
+    broker = MiniMqttBroker()
+    port = await broker.start()
+    url = f"mqtt://127.0.0.1:{port}"
+    hub = ConsoleHub(token=TOKEN)
+    bridge = MqttBridge(
+        hub,
+        url,
+        prefix=PREFIX,
+        client_id="py-bridge-conc-cancel",
+        controller_id="c-pycancel1",
+    )
+    try:
+        broker.set_hold_suback(True)
+        t1 = asyncio.create_task(bridge.start(connect_timeout=5.0))
+        await _wait_for(lambda: any(cid == "py-bridge-conc-cancel" for cid, _ in broker.subscribes))
+        t2 = asyncio.create_task(bridge.start(connect_timeout=5.0))
+        await asyncio.sleep(0.05)
+
+        t2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t2
+
+        assert not t1.done()
+        assert bridge._connect_future is not None
+        assert not bridge._connect_future.cancelled()
+
+        broker.set_hold_suback(False)
+        await t1
+        assert bridge._started is True
+        assert broker.connects.count("py-bridge-conc-cancel") == 1
+    finally:
+        broker.set_hold_suback(False)
+        try:
+            await bridge.stop()
+        except Exception:
+            pass
+        try:
+            await hub.close()
+        except Exception:
+            pass
+        await broker.stop()
+
+
+async def test_stale_client_on_publish_does_not_settle_restarted_client_pending_publish() -> None:
+    broker = MiniMqttBroker()
+    port = await broker.start()
+    url = f"mqtt://127.0.0.1:{port}"
+    hub = ConsoleHub(token=TOKEN)
+    bridge = MqttBridge(
+        hub,
+        url,
+        prefix=PREFIX,
+        client_id="py-bridge-pub-guard",
+        controller_id="c-pypub1",
+    )
+    try:
+        await bridge.start(connect_timeout=5.0)
+        old_client = bridge._client
+        assert old_client is not None
+        old_on_publish = old_client.on_publish
+
+        await bridge.stop()
+        await bridge.start(connect_timeout=5.0)
+        new_client = bridge._client
+        assert new_client is not None
+        assert new_client is not old_client
+
+        loop = asyncio.get_running_loop()
+        new_fut: asyncio.Future[None] = loop.create_future()
+        bridge._pending_publishes[42] = new_fut
+
+        # Late on_publish from the old client with the same mid must be ignored.
+        old_on_publish(old_client, None, 42)
+        await asyncio.sleep(0.02)
+        assert not new_fut.done()
+        assert bridge._pending_publishes.get(42) is new_fut
+
+        # The active client's on_publish for the same mid still resolves normally.
+        new_client.on_publish(new_client, None, 42)
+        await asyncio.wait_for(new_fut, timeout=1.0)
+        assert 42 not in bridge._pending_publishes
+    finally:
+        try:
+            await bridge.stop()
+        except Exception:
+            pass
+        try:
+            await hub.close()
+        except Exception:
+            pass
         await broker.stop()

@@ -88,6 +88,37 @@ class MiniMqttBroker:
         self._server: asyncio.AbstractServer | None = None
         self._clients: set[_ClientConn] = set()
         self._retained: dict[str, tuple[bytes, int]] = {}
+        self.connects: list[str] = []
+        self.subscribes: list[tuple[str, list[str]]] = []
+        self.hold_connack: bool = False
+        self.hold_suback: bool = False
+        self._connack_gate: asyncio.Event | None = None
+        self._suback_gate: asyncio.Event | None = None
+
+    def set_hold_connack(self, hold: bool) -> None:
+        self.hold_connack = hold
+        if hold:
+            self._connack_gate = asyncio.Event()
+        elif self._connack_gate is not None:
+            self._connack_gate.set()
+
+    def set_hold_suback(self, hold: bool) -> None:
+        self.hold_suback = hold
+        if hold:
+            self._suback_gate = asyncio.Event()
+        elif self._suback_gate is not None:
+            self._suback_gate.set()
+
+    def drop_client(self, client_id: str) -> int:
+        dropped = 0
+        for cl in list(self._clients):
+            if cl.client_id == client_id:
+                try:
+                    cl.writer.close()
+                except Exception:
+                    pass
+                dropped += 1
+        return dropped
 
     async def start(self) -> int:
         self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
@@ -164,6 +195,9 @@ class MiniMqttBroker:
                         pos += wm_len
                         conn.will_qos = (connect_flags >> 3) & 0x03
                         conn.will_retain = bool(connect_flags & 0x20)
+                    self.connects.append(conn.client_id)
+                    if self.hold_connack and self._connack_gate is not None:
+                        await self._connack_gate.wait()
                     writer.write(b"\x20\x02\x00\x00")  # CONNACK ok
                     await writer.drain()
 
@@ -203,6 +237,9 @@ class MiniMqttBroker:
                         conn.subscriptions[flt] = g
                         granted.append(g)
                         new_filters.append((flt, g))
+                    self.subscribes.append((conn.client_id, [flt for flt, _ in new_filters]))
+                    if self.hold_suback and self._suback_gate is not None:
+                        await self._suback_gate.wait()
                     suback_body = struct.pack("!H", pid) + bytes(granted)
                     writer.write(b"\x90" + _encode_rem_len(len(suback_body)) + suback_body)
                     # Deliver matching retained messages
