@@ -112,12 +112,11 @@ OPSLET_TOKEN=secret python examples/console_hub.py
 ## Running Tests
 
 ```bash
-# Run unit and security tests (C agent E2E tests are skipped automatically if OPSLET_BIN is unset)
+# Run unit and resilience tests (zero external infrastructure required)
 pytest tests
-
-# Run full E2E tests (pointing to the opslet binary)
-OPSLET_BIN=/path/to/opslet OPSLET_E2E_REQUIRE=1 pytest tests
 ```
+
+End-to-end interoperability tests against real `opslet`, Nginx, and Mosquitto containers live in the [`docker-integration`](https://github.com/opslet/docker-integration) repository.
 
 ## Directory Structure
 
@@ -135,7 +134,7 @@ OPSLET_BIN=/path/to/opslet OPSLET_E2E_REQUIRE=1 pytest tests
 │   ├── py.typed              # PEP 561 typing marker
 │   └── _mux.py / xfer.py / _tls.py
 ├── examples/             # Minimal runnable example scripts
-├── tests/                # Protocol, security, and E2E tests
+├── tests/                # Protocol, security, and resilience unit tests
 ├── docs/                 # Detailed documentation
 ├── pyproject.toml
 ├── LICENSE

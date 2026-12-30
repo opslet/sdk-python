@@ -34,12 +34,11 @@ pip install -e ".[dev]"
 Run tests:
 
 ```bash
-# Runs unit tests by default; skips C agent E2E tests when OPSLET_BIN is unset
+# Run unit and resilience tests (zero external dependencies)
 pytest tests
-
-# Run full E2E tests (pointing to the opslet binary; optionally set OPSLET_E2E_REQUIRE=1 to enforce execution)
-OPSLET_BIN=/path/to/opslet OPSLET_E2E_REQUIRE=1 pytest tests
 ```
+
+End-to-end interoperability tests against real `opslet`, Nginx, and Mosquitto containers live in the `docker-integration` repository.
 
 ---
 

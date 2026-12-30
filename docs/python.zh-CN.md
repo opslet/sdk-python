@@ -34,12 +34,11 @@ pip install -e ".[dev]"
 运行测试：
 
 ```bash
-# 默认运行单元测试；未设置 OPSLET_BIN 时自动跳过 C 端 E2E 测试
+# 运行单元与弹性测试（零外部依赖）
 pytest tests
-
-# 运行完整 E2E 测试（指向 opslet 二进制文件，可选加 OPSLET_E2E_REQUIRE=1 强制校验）
-OPSLET_BIN=/path/to/opslet OPSLET_E2E_REQUIRE=1 pytest tests
 ```
+
+对接真实 `opslet`、Nginx 与 Mosquitto 容器的端到端互通测试位于 `docker-integration` 仓库。
 
 ---
 
