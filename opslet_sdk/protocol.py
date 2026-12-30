@@ -29,6 +29,16 @@ FLAG_MASK = FLAG_EOF | FLAG_ACK | FLAG_ERR
 
 _HDR_STRUCT = struct.Struct(">BBBBIII")
 _MSG_COUNTER = itertools.count(1)
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"invalid JSON constant: {token}")
 
 
 class StreamKind(IntEnum):
@@ -153,18 +163,20 @@ def _validate_frame_fields(
     seq: int,
     payload_len: int,
 ) -> None:
-    if ver != PROTO_VER:
-        raise ProtocolError(f"unsupported frame version: {ver}")
-    if (flags & ~FLAG_MASK) != 0:
-        raise ProtocolError(f"unknown frame flags: 0x{flags:02x}")
-    if kind < StreamKind.STDOUT or kind > StreamKind.FILE_ACK:
-        raise ProtocolError(f"invalid stream frame kind: 0x{kind:02x}")
-    if stream_id <= 0 or stream_id > 0xFFFFFFFF:
-        raise ProtocolError(f"invalid stream_id: {stream_id}")
-    if seq < 0 or seq > 0xFFFFFFFF:
-        raise ProtocolError(f"invalid seq: {seq}")
-    if payload_len < 0 or payload_len > MAX_FRAME_PAYLOAD:
-        raise ProtocolError(f"frame payload length out of range: {payload_len}")
+    if not _is_strict_int(ver) or ver != PROTO_VER:
+        raise ProtocolError(f"unsupported frame version: {ver!r}")
+    if not _is_strict_int(flags) or flags < 0 or (flags & ~FLAG_MASK) != 0:
+        flags_repr = f"0x{flags:02x}" if _is_strict_int(flags) else repr(flags)
+        raise ProtocolError(f"unknown frame flags: {flags_repr}")
+    if not _is_strict_int(kind) or kind < StreamKind.STDOUT or kind > StreamKind.FILE_ACK:
+        kind_repr = f"0x{kind:02x}" if _is_strict_int(kind) else repr(kind)
+        raise ProtocolError(f"invalid stream frame kind: {kind_repr}")
+    if not _is_strict_int(stream_id) or stream_id <= 0 or stream_id > 0xFFFFFFFF:
+        raise ProtocolError(f"invalid stream_id: {stream_id!r}")
+    if not _is_strict_int(seq) or seq < 0 or seq > 0xFFFFFFFF:
+        raise ProtocolError(f"invalid seq: {seq!r}")
+    if not _is_strict_int(payload_len) or payload_len < 0 or payload_len > MAX_FRAME_PAYLOAD:
+        raise ProtocolError(f"frame payload length out of range: {payload_len!r}")
     if kind == StreamKind.FILE_ACK and payload_len != 0:
         raise ProtocolError(f"FILE_ACK frame must have len == 0, got {payload_len}")
 
@@ -188,7 +200,7 @@ class Frame:
         _validate_frame_fields(
             self.ver,
             self.flags,
-            int(self.kind),
+            self.kind,
             self.stream_id,
             self.seq,
             len(self.payload),
@@ -333,20 +345,25 @@ class Envelope:
             raise ProtocolError(f"invalid envelope type: {self.type!r}")
         if not is_valid_op(self.op):
             raise ProtocolError(f"invalid envelope op: {self.op!r}")
-        if self.ts is not None and (not isinstance(self.ts, int) or isinstance(self.ts, bool)):
-            raise ProtocolError("envelope.ts must be an integer")
+        if self.ts is not None and (
+            not _is_strict_int(self.ts)
+            or self.ts < _INT64_MIN
+            or self.ts > _INT64_MAX
+        ):
+            raise ProtocolError("envelope.ts must be an int64 integer")
         if self.data is not None and not isinstance(self.data, dict):
             raise ProtocolError("envelope data must be a JSON object")
         if self.err is not None:
             if self.type != "resp":
                 raise ProtocolError("envelope.err is only allowed on type 'resp'")
+            if self.data is not None:
+                raise ProtocolError("envelope cannot contain both 'data' and 'err'")
             if not isinstance(self.err, dict):
                 raise ProtocolError("envelope err must be a JSON object")
             code = self.err.get("code")
             msg = self.err.get("msg")
             if (
-                not isinstance(code, int)
-                or isinstance(code, bool)
+                not _is_strict_int(code)
                 or code <= 0
                 or code > 0x7FFFFFFF
             ):
@@ -371,7 +388,15 @@ class Envelope:
         return obj
 
     def to_json(self) -> str:
-        return json.dumps(self.to_dict(), separators=(",", ":"), ensure_ascii=False)
+        try:
+            return json.dumps(
+                self.to_dict(),
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+        except ValueError as exc:
+            raise ProtocolError(f"envelope contains non-JSON value: {exc}") from exc
 
     def raise_for_error(self) -> None:
         if self.err is not None:
@@ -416,8 +441,8 @@ class Envelope:
     def from_json(cls, raw: str | bytes | bytearray) -> Envelope:
         try:
             text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
-            parsed = json.loads(text)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            parsed = json.loads(text, parse_constant=_reject_json_constant)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             raise ProtocolError(f"malformed JSON envelope: {exc}") from exc
         return cls.from_dict(parsed)
 

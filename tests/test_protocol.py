@@ -168,6 +168,98 @@ def test_envelope_and_error_mapping() -> None:
         Envelope.from_json('{"v":1,"id":"a","type":"req","op":"nodot"}')
 
 
+def test_envelope_parsing_hardening_and_c_core_alignment() -> None:
+    # Deeply nested JSON (RecursionError) converted to ProtocolError
+    # CPython 3.12+ raises the C recursion limit above sys.getrecursionlimit(), so use 10000+ levels.
+    deep = '{"v":1,"id":"d1","type":"req","op":"sys.ping","data":{"x":' + ("[" * 10000) + ("]" * 10000) + "}}"
+    with pytest.raises(ProtocolError):
+        Envelope.from_json(deep)
+
+    # Oversized integer string (>4300 digits -> ValueError on Python 3.11+) converted to ProtocolError
+    huge_int_json = '{"v":1,"id":"d2","type":"req","op":"sys.ping","data":{"n":' + ("9" * 4500) + "}}"
+    with pytest.raises(ProtocolError):
+        Envelope.from_json(huge_int_json)
+
+    # NaN / Infinity / -Infinity rejected on both parse and serialize
+    for bad_const in ("NaN", "Infinity", "-Infinity"):
+        with pytest.raises(ProtocolError):
+            Envelope.from_json(
+                f'{{"v":1,"id":"c1","type":"req","op":"sys.ping","data":{{"x":{bad_const}}}}}'
+            )
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        env = Envelope.req("sys.ping", {"x": bad_float}, msg_id="c2")
+        with pytest.raises(ProtocolError):
+            env.to_json()
+
+    # resp with both non-null data and err rejected on parse and serialize
+    with pytest.raises(ProtocolError):
+        Envelope.from_json(
+            '{"v":1,"id":"r1","type":"resp","op":"sys.ping","data":{},"err":{"code":4000,"msg":"bad"}}'
+        )
+    with pytest.raises(ProtocolError):
+        Envelope(
+            v=PROTO_VER,
+            id="r1",
+            type="resp",
+            op="sys.ping",
+            data={},
+            err={"code": ErrorCode.BAD_REQUEST, "msg": "bad"},
+        ).to_json()
+
+    # null data with err, or data with null err, remain valid
+    err_with_null_data = Envelope.from_json(
+        '{"v":1,"id":"r2","type":"resp","op":"sys.ping","data":null,"err":{"code":4000,"msg":"bad"}}'
+    )
+    assert err_with_null_data.data is None
+    assert err_with_null_data.err == {"code": ErrorCode.BAD_REQUEST, "msg": "bad"}
+    ok_with_null_err = Envelope.from_json(
+        '{"v":1,"id":"r3","type":"resp","op":"sys.ping","data":{"ok":true},"err":null}'
+    )
+    assert ok_with_null_err.data == {"ok": True}
+    assert ok_with_null_err.err is None
+
+    # ts bounded to int64 range
+    i64_max = (1 << 63) - 1
+    i64_min = -(1 << 63)
+    assert Envelope.from_json(f'{{"v":1,"id":"t1","type":"req","op":"sys.ping","ts":{i64_max}}}').ts == i64_max
+    assert Envelope.from_json(f'{{"v":1,"id":"t2","type":"req","op":"sys.ping","ts":{i64_min}}}').ts == i64_min
+    with pytest.raises(ProtocolError):
+        Envelope.from_json(f'{{"v":1,"id":"t3","type":"req","op":"sys.ping","ts":{i64_max + 1}}}')
+    with pytest.raises(ProtocolError):
+        Envelope.from_json(f'{{"v":1,"id":"t4","type":"req","op":"sys.ping","ts":{i64_min - 1}}}')
+    with pytest.raises(ProtocolError):
+        Envelope.req("sys.ping", {}, msg_id="t5", ts=i64_max + 1)
+
+    # Invalid UTF-8 bytes rejected with ProtocolError
+    bad_utf8 = b'{"v":1,"id":"u1","type":"req","op":"sys.ping","data":{"x":"\xff\xfe"}}'
+    with pytest.raises(ProtocolError):
+        Envelope.from_json(bad_utf8)
+
+
+def test_frame_strict_integer_field_validation() -> None:
+    # bool, float, and str rejected for all integer header fields
+    for bad_kind in (True, False, 1.5, "1"):
+        with pytest.raises(ProtocolError):
+            Frame(kind=bad_kind, stream_id=1, seq=0)  # type: ignore[arg-type]
+    for bad_flags in (True, False, 1.5, -1, "0"):
+        with pytest.raises(ProtocolError):
+            Frame(kind=StreamKind.STDOUT, stream_id=1, seq=0, flags=bad_flags)  # type: ignore[arg-type]
+    for bad_ver in (True, 1.0, 1.5, "1"):
+        with pytest.raises(ProtocolError):
+            Frame(kind=StreamKind.STDOUT, stream_id=1, seq=0, ver=bad_ver)  # type: ignore[arg-type]
+    for bad_sid in (True, False, 1.5, "1"):
+        with pytest.raises(ProtocolError):
+            Frame(kind=StreamKind.STDOUT, stream_id=bad_sid, seq=0)  # type: ignore[arg-type]
+    for bad_seq in (True, False, 0.0, 1.5, "0"):
+        with pytest.raises(ProtocolError):
+            Frame(kind=StreamKind.STDOUT, stream_id=1, seq=bad_seq)  # type: ignore[arg-type]
+
+    # StreamKind IntEnum and plain int remain valid
+    f_enum = Frame(kind=StreamKind.STDOUT, stream_id=1, seq=0)
+    f_int = Frame(kind=1, stream_id=1, seq=0)
+    assert f_enum.encode() == f_int.encode()
+
+
 def test_atomic_file_writer_commit_and_cleanup(tmp_path: Path) -> None:
     dst = tmp_path / "out.bin"
     payload = b"opslet-atomic-data"
