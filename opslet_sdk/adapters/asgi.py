@@ -32,9 +32,11 @@ from ..sec import (
     derive_http_resp_key,
     gen_nonce_hex,
     is_valid_node_id,
+    parse_auth_sig_ex,
     peek_record,
     sha256_hex,
     verify_http_req,
+    verify_record_mac,
 )
 
 ASGIScope = dict[str, Any]
@@ -45,6 +47,7 @@ ASGIApp = Callable[[ASGIScope, ASGIReceive, ASGISend], Awaitable[None]]
 DEFAULT_MAX_CTRL_BODY_BYTES = 2 * 1024 * 1024
 DEFAULT_MAX_FRAMES_BODY_BYTES = 8 * 1024 * 1024
 DEFAULT_MAX_WS_MESSAGE_BYTES = 2 * 1024 * 1024
+_MAX_INT_HEADER_DIGITS = 20
 
 _logger = logging.getLogger("opslet_sdk.asgi")
 
@@ -54,6 +57,14 @@ class _PayloadTooLarge(Exception):
 
 
 class _ClientDisconnected(Exception):
+    pass
+
+
+class _DuplicateHeaderError(Exception):
+    pass
+
+
+class _BadRequest(Exception):
     pass
 
 
@@ -116,18 +127,42 @@ class _RangeFileReader:
 
 def _get_header(scope: ASGIScope, name: bytes) -> str | None:
     target = name.lower()
+    found: str | None = None
     for k, v in scope.get("headers") or ():
         if isinstance(k, (bytes, bytearray)) and isinstance(v, (bytes, bytearray)):
             if bytes(k).lower() == target:
-                return bytes(v).decode("latin-1")
-    return None
+                if found is not None:
+                    raise _DuplicateHeaderError(target.decode("ascii", errors="replace"))
+                found = bytes(v).decode("latin-1")
+    return found
+
+
+def _parse_range_int(raw: str) -> int | None:
+    if not raw or len(raw) > _MAX_INT_HEADER_DIGITS or not raw.isascii() or not raw.isdigit():
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
 
 
 async def _read_http_body(scope: ASGIScope, receive: ASGIReceive, max_bytes: int) -> bytes:
-    cl_hdr = _get_header(scope, b"content-length")
+    try:
+        cl_hdr = _get_header(scope, b"content-length")
+    except _DuplicateHeaderError as exc:
+        raise _BadRequest("duplicate content-length header") from exc
     if cl_hdr is not None:
         cl_str = cl_hdr.strip()
-        if cl_str.isascii() and cl_str.isdigit() and int(cl_str) > max_bytes:
+        if not cl_str or not cl_str.isascii() or not cl_str.isdigit():
+            raise _BadRequest("invalid content-length header")
+        cl_norm = cl_str.lstrip("0") or "0"
+        if len(cl_norm) > _MAX_INT_HEADER_DIGITS:
+            raise _PayloadTooLarge()
+        try:
+            cl_val = int(cl_norm)
+        except ValueError as exc:
+            raise _PayloadTooLarge() from exc
+        if cl_val > max_bytes:
             raise _PayloadTooLarge()
     chunks: list[bytes] = []
     total = 0
@@ -230,26 +265,20 @@ def _parse_range_header(range_hdr: str, total_size: int) -> tuple[int, int] | No
     left = left.strip()
     right = right.strip()
     if left == "":
-        if not right.isascii() or not right.isdigit():
-            return None
-        suffix = int(right)
-        if suffix <= 0:
+        suffix = _parse_range_int(right)
+        if suffix is None or suffix <= 0:
             return None
         start = max(0, total_size - suffix)
         end = total_size - 1
         return start, end
-    if not left.isascii() or not left.isdigit():
-        return None
-    start = int(left)
-    if start < 0 or start >= total_size:
+    start = _parse_range_int(left)
+    if start is None or start < 0 or start >= total_size:
         return None
     if right == "":
         end = total_size - 1
     else:
-        if not right.isascii() or not right.isdigit():
-            return None
-        end = int(right)
-        if end < start:
+        end = _parse_range_int(right)
+        if end is None or end < start:
             return None
         if end >= total_size:
             end = total_size - 1
@@ -350,7 +379,15 @@ def create_asgi_app(
         method = str(scope.get("method") or "GET").upper()
         qs_raw = scope.get("query_string")
         raw_query = bytes(qs_raw).decode("latin-1") if isinstance(qs_raw, (bytes, bytearray)) else ""
-        node_id = (_get_header(scope, b"x-node-id") or "").strip()
+        try:
+            node_id = (_get_header(scope, b"x-node-id") or "").strip()
+            hdr_auth = _get_header(scope, b"authorization")
+            hdr_ts = _get_header(scope, b"x-opslet-ts")
+            hdr_nonce = _get_header(scope, b"x-opslet-nonce")
+            hdr_content_sha256 = _get_header(scope, b"x-opslet-content-sha256")
+        except _DuplicateHeaderError:
+            await _send_error(send, 401, ErrorCode.UNAUTHORIZED, "unauthorized", op="sys.auth")
+            return
 
         if not node_id or not is_valid_node_id(node_id):
             await _send_error(send, 401, ErrorCode.UNAUTHORIZED, "unauthorized", op="sys.auth")
@@ -365,20 +402,33 @@ def create_asgi_app(
             await _send_error(send, 401, ErrorCode.UNAUTHORIZED, "unauthorized", op="sys.auth")
             return
 
+        # Pre-verify auth header format and HMAC before resolve_encrypt so
+        # unauthenticated callers cannot probe node encryption config or missing deps.
+        parsed_sig = parse_auth_sig_ex(hdr_auth)
+        if parsed_sig is None:
+            await _send_error(send, 401, ErrorCode.UNAUTHORIZED, "unauthorized", op="sys.auth")
+            return
+        pre_status, _ = verify_http_req(
+            sk,
+            method,
+            full_path,
+            raw_query,
+            node_id,
+            hdr_auth,
+            hdr_ts,
+            hdr_nonce,
+            hdr_content_sha256,
+            expected_encrypt=parsed_sig[0],
+            actual_body_sha256_hex=None,
+            nonce_cache=None,
+            scope_key=node_id,
+        )
+        if pre_status not in (HttpVerifyStatus.OK, HttpVerifyStatus.ERR_SKEW):
+            await _send_error(send, 401, ErrorCode.UNAUTHORIZED, "unauthorized", op="sys.auth")
+            return
+
         try:
             expected_encrypt = await hub.resolve_encrypt(node_id)
-        except OpsletError as exc:
-            if exc.code == ErrorCode.NOT_SUPPORTED:
-                _logger.error("encryption unsupported for HTTP node %s: %s", node_id, exc.msg)
-                await _send_error(
-                    send, 501, ErrorCode.NOT_SUPPORTED, exc.msg, op="sys.auth"
-                )
-            else:
-                _logger.error("resolve_encrypt failed for HTTP node %s: %s", node_id, exc.msg)
-                await _send_error(
-                    send, 500, ErrorCode.INTERNAL_ERROR, "internal error", op="sys.auth"
-                )
-            return
         except Exception as exc:
             _logger.error("resolve_encrypt failed for HTTP node %s: %s", node_id, exc)
             await _send_error(send, 500, ErrorCode.INTERNAL_ERROR, "internal error", op="sys.auth")
@@ -391,10 +441,10 @@ def create_asgi_app(
             full_path,
             raw_query,
             node_id,
-            _get_header(scope, b"authorization"),
-            _get_header(scope, b"x-opslet-ts"),
-            _get_header(scope, b"x-opslet-nonce"),
-            _get_header(scope, b"x-opslet-content-sha256"),
+            hdr_auth,
+            hdr_ts,
+            hdr_nonce,
+            hdr_content_sha256,
             expected_encrypt=expected_encrypt,
             actual_body_sha256_hex=None if method == "POST" else EMPTY_SHA256_HEX,
             nonce_cache=hub.http_nonce_cache,
@@ -444,6 +494,15 @@ def create_asgi_app(
                 raw_body = await _read_http_body(scope, receive, max_sz)
             except _ClientDisconnected:
                 return
+            except _BadRequest as exc:
+                await _send_error(
+                    send,
+                    400,
+                    ErrorCode.BAD_REQUEST,
+                    str(exc),
+                    req_ctx=req_ctx,
+                )
+                return
             except _PayloadTooLarge:
                 await _send_error(
                     send,
@@ -467,6 +526,29 @@ def create_asgi_app(
             if req_ctx.encrypted and raw_body:
                 rk, rn = derive_http_req_key(req_ctx.sk, req_ctx.node_id, req_ctx.req_nonce)
                 raw_body = chacha20_xor(rk, rn, raw_body)
+        else:
+            try:
+                cl_hdr = _get_header(scope, b"content-length")
+            except _DuplicateHeaderError:
+                await _send_error(
+                    send,
+                    400,
+                    ErrorCode.BAD_REQUEST,
+                    "duplicate content-length header",
+                    req_ctx=req_ctx,
+                )
+                return
+            if cl_hdr is not None:
+                cl_str = cl_hdr.strip()
+                if not cl_str or not cl_str.isascii() or not cl_str.isdigit():
+                    await _send_error(
+                        send,
+                        400,
+                        ErrorCode.BAD_REQUEST,
+                        "invalid content-length header",
+                        req_ctx=req_ctx,
+                    )
+                    return
 
         if method == "POST" and subpath == "/poll":
             assert raw_body is not None
@@ -603,7 +685,16 @@ def create_asgi_app(
                 if live_mtime_ms <= 0:
                     live_mtime_ms = staged.mtime_ms
                 total = staged.total_size
-                range_hdr = _get_header(scope, b"range")
+                try:
+                    range_hdr = _get_header(scope, b"range")
+                except _DuplicateHeaderError:
+                    hdrs = [
+                        (b"content-range", f"bytes */{total}".encode("ascii")),
+                        (b"content-length", b"0"),
+                    ] + _sig_header_pairs(req_ctx, 416, EMPTY_SHA256_HEX)
+                    await send({"type": "http.response.start", "status": 416, "headers": hdrs})
+                    await send({"type": "http.response.body", "body": b"", "more_body": False})
+                    return
                 if total == 0:
                     if range_hdr:
                         hdrs = [
@@ -693,32 +784,51 @@ def create_asgi_app(
                     return h.hexdigest(), n, hash_last_act
 
                 buffered_chunk: bytes | None = None
-                if length <= 1024 * 1024:
-                    buffered_chunk = await asyncio.to_thread(_read_range_bytes)
-                    if len(buffered_chunk) < length:
-                        await _send_error(
-                            send,
-                            409,
-                            ErrorCode.CONFLICT,
-                            "staged file truncated",
-                            op="file.put",
-                            req_ctx=req_ctx,
-                        )
-                        return
-                    chunk_sha = sha256_hex(buffered_chunk)
-                else:
-                    chunk_sha, hashed_len, last_activity = await asyncio.to_thread(_hash_range)
-                    if hashed_len < length:
-                        await _send_error(
-                            send,
-                            409,
-                            ErrorCode.CONFLICT,
-                            "staged file truncated",
-                            op="file.put",
-                            req_ctx=req_ctx,
-                        )
-                        return
-                fresh_post_ok, post_mtime_ms = await asyncio.to_thread(staged.check_source_fresh)
+                try:
+                    if length <= 1024 * 1024:
+                        buffered_chunk = await asyncio.to_thread(_read_range_bytes)
+                        if len(buffered_chunk) < length:
+                            await _send_error(
+                                send,
+                                409,
+                                ErrorCode.CONFLICT,
+                                "staged file truncated",
+                                op="file.put",
+                                req_ctx=req_ctx,
+                            )
+                            return
+                        chunk_sha = sha256_hex(buffered_chunk)
+                    else:
+                        chunk_sha, hashed_len, last_activity = await asyncio.to_thread(_hash_range)
+                        if hashed_len < length:
+                            await _send_error(
+                                send,
+                                409,
+                                ErrorCode.CONFLICT,
+                                "staged file truncated",
+                                op="file.put",
+                                req_ctx=req_ctx,
+                            )
+                            return
+                    fresh_post_ok, post_mtime_ms = await asyncio.to_thread(
+                        staged.check_source_fresh
+                    )
+                except OSError as exc:
+                    _logger.warning(
+                        "staged file read failed for node %s xfer_id=%s: %s",
+                        node_id,
+                        xfer_id,
+                        exc,
+                    )
+                    await _send_error(
+                        send,
+                        500,
+                        ErrorCode.INTERNAL_ERROR,
+                        "internal error",
+                        op="file.put",
+                        req_ctx=req_ctx,
+                    )
+                    return
                 if not fresh_post_ok:
                     await _send_error(
                         send,
@@ -779,16 +889,27 @@ def create_asgi_app(
     async def _handle_websocket(scope: ASGIScope, receive: ASGIReceive, send: ASGISend) -> None:
         subpath = _extract_subpath(scope)
         if subpath != "/ws":
-            await send({"type": "websocket.close", "code": 4404})
+            try:
+                await send({"type": "websocket.close", "code": 4404})
+            except Exception:
+                pass
             return
 
-        header_node_id = (_get_header(scope, b"x-node-id") or "").strip()
+        dup_node_id_header = False
+        try:
+            header_node_id = (_get_header(scope, b"x-node-id") or "").strip()
+        except _DuplicateHeaderError:
+            header_node_id = ""
+            dup_node_id_header = True
 
         msg = await receive()
         if msg["type"] != "websocket.connect":
             return
 
-        await send({"type": "websocket.accept"})
+        try:
+            await send({"type": "websocket.accept"})
+        except Exception:
+            return
         send_lock = asyncio.Lock()
         close_sent = False
         close_event = asyncio.Event()
@@ -805,11 +926,27 @@ def create_asgi_app(
                 except Exception:
                     pass
 
+        async def _send_handshake_bytes(pkt: bytes) -> bool:
+            nonlocal close_sent
+            async with send_lock:
+                if close_sent:
+                    return False
+                try:
+                    await send({"type": "websocket.send", "bytes": pkt})
+                    return True
+                except Exception:
+                    close_sent = True
+                    return False
+
         def _request_close(code: int = 1000) -> None:
             nonlocal forced_close_code
             if not close_event.is_set():
                 forced_close_code = code
                 close_event.set()
+
+        if dup_node_id_header:
+            await _send_close(4401)
+            return
 
         # Authenticated reverse WS: Binary-only 2-step handshake + outer security record layer
         loop = asyncio.get_running_loop()
@@ -843,9 +980,19 @@ def create_asgi_app(
             sk = await hub.resolve_secret(nid)
         except Exception as exc:
             _logger.warning("resolve_secret failed for WS node %s: %s", nid, exc)
-            await _send_close(4401)
+            await _send_close(1011)
             return
         if not sk:
+            await _send_close(4401)
+            return
+
+        rx_aad = f"ws-rev:a2c:{nid}"
+        tx_aad = f"ws-rev:c2a:{nid}"
+        channel_id = f"ws-rev:{nid}"
+
+        # Pre-verify AUTH_INIT MAC before resolve_encrypt so unauthenticated
+        # callers cannot trigger encrypt_provider or probe encryption config.
+        if not verify_record_mac(init_raw, sk.encode("utf-8"), rx_aad):
             await _send_close(4401)
             return
 
@@ -856,9 +1003,6 @@ def create_asgi_app(
             await _send_close(1011)
             return
 
-        rx_aad = f"ws-rev:a2c:{nid}"
-        tx_aad = f"ws-rev:c2a:{nid}"
-        channel_id = f"ws-rev:{nid}"
         sec = SecSession(is_agent=False, encrypt=expected_encrypt)
         if (
             len(init_raw) >= SEC_OVERHEAD
@@ -887,16 +1031,20 @@ def create_asgi_app(
             return
 
         resp_pkt, _ = hs_res
-        async with send_lock:
-            await send({"type": "websocket.send", "bytes": resp_pkt})
+        if not await _send_handshake_bytes(resp_pkt):
+            return
 
         async def _send_sec_text(text: str) -> None:
             async with send_lock:
+                if close_sent:
+                    raise ConnectionError("websocket closed")
                 pkt, _ = sec.wrap_data(RecType.DATA_CTRL, tx_aad, text.encode("utf-8"))
                 await send({"type": "websocket.send", "bytes": pkt})
 
         async def _send_sec_binary(data: bytes) -> None:
             async with send_lock:
+                if close_sent:
+                    raise ConnectionError("websocket closed")
                 pkt, _ = sec.wrap_data(RecType.DATA_FRAME, tx_aad, data)
                 await send({"type": "websocket.send", "bytes": pkt})
 
@@ -984,8 +1132,17 @@ def create_asgi_app(
                 if rec.flags == RecType.AUTH_INIT:
                     try:
                         rekey_sk = await hub.resolve_secret(nid)
-                    except Exception:
-                        rekey_sk = None
+                    except Exception as exc:
+                        _logger.warning(
+                            "resolve_secret failed during WS %s for node %s: %s",
+                            "rekey" if session is not None else "handshake",
+                            nid,
+                            exc,
+                        )
+                        if session is None:
+                            await _send_close(1011)
+                            break
+                        continue
                     rekey_res = (
                         sec.handle_init(
                             rekey_sk,
@@ -1000,8 +1157,8 @@ def create_asgi_app(
                         else None
                     )
                     if rekey_res is not None:
-                        async with send_lock:
-                            await send({"type": "websocket.send", "bytes": rekey_res[0]})
+                        if not await _send_handshake_bytes(rekey_res[0]):
+                            break
                     elif session is None:
                         await _send_close(4401)
                         break
