@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterator, Literal
 
+from ._http_transport import _validate_task_id
 from ._mux import _PendingRpc, _StreamMux
 from .client import (
     ExecResult,
@@ -383,12 +384,11 @@ class NodeHandle:
         offset: int = 0,
         limit: int = 32768,
     ) -> dict[str, Any]:
-        if not task_id:
-            raise OpsletError(ErrorCode.BAD_REQUEST, "task_id is required", op="exec.log")
+        valid_task_id = _validate_task_id(task_id, op="exec.log")
         offset, limit = _normalize_exec_log_args(offset, limit)
         return await self.rpc(
             "exec.log",
-            {"task_id": task_id, "offset": offset, "limit": limit},
+            {"task_id": valid_task_id, "offset": offset, "limit": limit},
         )
 
     async def exec(

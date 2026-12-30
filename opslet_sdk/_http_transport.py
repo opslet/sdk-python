@@ -18,7 +18,15 @@ from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 import httpx
 
-from .protocol import Envelope, ErrorCode, OpsletError, ProtocolError
+from .protocol import (
+    MAX_ID_LEN,
+    Envelope,
+    ErrorCode,
+    OpsletError,
+    ProtocolError,
+    _is_strict_int,
+    is_valid_id,
+)
 from .sec import (
     EMPTY_SHA256_HEX,
     ChaCha20Stream,
@@ -47,6 +55,35 @@ from .xfer import (
 _MAX_ERR_BODY_BYTES = 65536
 _MAX_PUT_RESP_BODY_BYTES = 2 * 1024 * 1024
 _MAX_RPC_RESP_BODY_BYTES = 8 * 1024 * 1024
+_SAFE_UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _validate_upload_id(raw: Any) -> str:
+    if (
+        not isinstance(raw, str)
+        or not (1 <= len(raw) <= MAX_ID_LEN)
+        or raw == "init"
+        or not _SAFE_UPLOAD_ID_RE.fullmatch(raw)
+    ):
+        raise OpsletError(
+            ErrorCode.BAD_REQUEST,
+            "invalid upload_id from server",
+            op="file.put",
+        )
+    return raw
+
+
+def _validate_task_id(task_id: Any, *, op: str = "exec.log") -> str:
+    if not isinstance(task_id, str) or not task_id:
+        raise OpsletError(ErrorCode.BAD_REQUEST, "task_id is required", op=op)
+    if (
+        not is_valid_id(task_id)
+        or task_id in (".", "..")
+        or not _SAFE_TASK_ID_RE.fullmatch(task_id)
+    ):
+        raise OpsletError(ErrorCode.BAD_REQUEST, "invalid task_id", op=op)
+    return task_id
 
 
 def _build_http_base(base_url: str) -> str:
@@ -84,10 +121,22 @@ class _DirectHttpTransport:
         self._http: httpx.AsyncClient | None = None
         self._http_base_path: str = ""
         self._clock_offset_ms: int = 0
+        self._close_gen: int = 0
 
-    def open(self, base_url: str) -> None:
+    async def open(self, base_url: str) -> None:
         base_http = _build_http_base(base_url)
-        self._http_base_path = urlsplit(base_http).path.rstrip("/")
+        base_path = urlsplit(base_http).path.rstrip("/")
+        close_gen = self._close_gen
+        while self._http is not None and self._close_gen == close_gen:
+            prev = self._http
+            self._http = None
+            try:
+                await prev.aclose()
+            except Exception:
+                pass
+        if self._close_gen != close_gen:
+            raise OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed")
+        self._http_base_path = base_path
         self._http = httpx.AsyncClient(
             base_url=base_http,
             timeout=httpx.Timeout(self._default_timeout),
@@ -95,10 +144,21 @@ class _DirectHttpTransport:
         )
 
     async def close(self) -> None:
+        self._close_gen += 1
         client = self._http
         self._http = None
         if client is not None:
             await client.aclose()
+
+    def _require_client(self, op: str, *, close_gen: int | None = None) -> httpx.AsyncClient:
+        client = self._http
+        if (
+            client is None
+            or client.is_closed
+            or (close_gen is not None and self._close_gen != close_gen)
+        ):
+            raise OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", op=op)
+        return client
 
     def _sign_http_headers(
         self,
@@ -187,10 +247,11 @@ class _DirectHttpTransport:
         max_bytes: int,
         op: str,
         timeout_msg: str,
+        close_gen: int | None = None,
     ) -> httpx.Response:
-        assert self._http is not None
+        client = self._require_client(op, close_gen=close_gen)
         try:
-            async with self._http.stream(
+            async with client.stream(
                 method,
                 url,
                 content=content,
@@ -221,6 +282,10 @@ class _DirectHttpTransport:
                 )
         except httpx.TimeoutException as exc:
             raise OpsletError(ErrorCode.TIMEOUT, timeout_msg, op=op) from exc
+        except (RuntimeError, httpx.HTTPError) as exc:
+            if self._http is not client or client.is_closed:
+                raise OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed", op=op) from exc
+            raise
 
     async def signed_request(
         self,
@@ -235,6 +300,7 @@ class _DirectHttpTransport:
     ) -> httpx.Response:
         full_path = f"{self._http_base_path}{path}" if self._http_base_path else path
         rel_url = f"{full_path}?{raw_query}" if raw_query else full_path
+        close_gen = self._close_gen
         for attempt in range(2):
             wire_body, preset_nonce, body_sha = self._encrypt_req_body(body)
             headers, req_nonce = self._sign_http_headers(
@@ -253,6 +319,7 @@ class _DirectHttpTransport:
                 max_bytes=_MAX_RPC_RESP_BODY_BYTES,
                 op=op,
                 timeout_msg=f"RPC '{op}' timed out",
+                close_gen=close_gen,
             )
             sig_ok, calibrated, _, resp_nonce = self._verify_http_response(
                 resp, method, path, raw_query, req_nonce, body_sha256_hex=sha256_hex(resp.content)
@@ -276,7 +343,8 @@ class _DirectHttpTransport:
         raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)", op=op)
 
     async def fetch_log(self, task_id: str, offset: int, limit: int) -> dict[str, Any]:
-        path = f"/v1/tasks/{quote(task_id, safe='')}/log"
+        valid_task_id = _validate_task_id(task_id, op="exec.log")
+        path = f"/v1/tasks/{quote(valid_task_id, safe='')}/log"
         raw_query = urlencode({"offset": offset, "limit": limit})
         resp = await self.signed_request("GET", path, raw_query, b"", op="exec.log")
         try:
@@ -299,6 +367,8 @@ class _DirectHttpTransport:
         payload: dict[str, Any] | None,
         timeout_sec: float,
         op: str,
+        *,
+        close_gen: int | None = None,
     ) -> tuple[int, dict[str, Any], str]:
         body_bytes = (
             json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -306,6 +376,7 @@ class _DirectHttpTransport:
             else b""
         )
         full_url = f"{self._http_base_path}{rel_path}" if self._http_base_path else rel_path
+        eff_close_gen = self._close_gen if close_gen is None else close_gen
         for attempt in range(2):
             wire_body, preset_nonce, body_sha = self._encrypt_req_body(body_bytes)
             auth_hdrs, req_nonce = self._sign_http_headers(
@@ -325,6 +396,7 @@ class _DirectHttpTransport:
                 max_bytes=_MAX_PUT_RESP_BODY_BYTES,
                 op=op,
                 timeout_msg=f"{method} {rel_path} timed out",
+                close_gen=eff_close_gen,
             )
             sig_ok, calibrated, _, resp_nonce = self._verify_http_response(
                 resp, method, rel_path, "", req_nonce, body_sha256_hex=sha256_hex(resp.content)
@@ -358,6 +430,8 @@ class _DirectHttpTransport:
         hash_with_stream: Callable[[ChaCha20Stream | None], Awaitable[str]] | None,
         body_iter: Callable[[], AsyncIterator[bytes]],
         timeout_sec: float,
+        *,
+        close_gen: int | None = None,
     ) -> tuple[int, dict[str, Any], str]:
         rel_path = f"/v1/file/upload/{quote(upload_id, safe='')}"
         raw_query = f"offset={offset}"
@@ -366,7 +440,9 @@ class _DirectHttpTransport:
             if self._http_base_path
             else f"{rel_path}?{raw_query}"
         )
+        eff_close_gen = self._close_gen if close_gen is None else close_gen
         for attempt in range(2):
+            self._require_client("file.put", close_gen=eff_close_gen)
             preset_nonce: str | None = None
             send_content: Any
             if self._encrypt and seg_len > 0:
@@ -374,6 +450,7 @@ class _DirectHttpTransport:
                 key, nonce12 = derive_http_req_key(self._get_token(), "", preset_nonce)
                 assert hash_with_stream is not None
                 eff_sha = await hash_with_stream(ChaCha20Stream(key, nonce12, 0))
+                self._require_client("file.put", close_gen=eff_close_gen)
 
                 async def _enc_body_iter(
                     k: bytes = key, n12: bytes = nonce12
@@ -404,6 +481,7 @@ class _DirectHttpTransport:
                 max_bytes=_MAX_PUT_RESP_BODY_BYTES,
                 op="file.put",
                 timeout_msg="HTTP segment upload timed out",
+                close_gen=eff_close_gen,
             )
             sig_ok, calibrated, _, resp_nonce = self._verify_http_response(
                 resp, "PUT", rel_path, raw_query, req_nonce, body_sha256_hex=sha256_hex(resp.content)
@@ -440,6 +518,7 @@ class _DirectHttpTransport:
         timeout_sec: float,
         on_progress: ProgressCallback | None,
     ) -> FileTransferResult:
+        close_gen = self._close_gen
         eff_timeout = timeout_sec
         seekable = isinstance(local_src, (str, os.PathLike, bytes, bytearray))
         if not seekable and resume_id:
@@ -448,7 +527,16 @@ class _DirectHttpTransport:
                 "resume_id is not supported for non-seekable streams",
                 op="file.put",
             )
-        req_seg_size = segment_size or (16 * 1024 * 1024)
+        if segment_size is None:
+            req_seg_size = 16 * 1024 * 1024
+        else:
+            if not _is_strict_int(segment_size) or segment_size <= 0:
+                raise OpsletError(
+                    ErrorCode.BAD_REQUEST,
+                    "invalid segment_size: expected positive integer",
+                    op="file.put",
+                )
+            req_seg_size = segment_size
         if not seekable and req_seg_size > 16 * 1024 * 1024:
             req_seg_size = 16 * 1024 * 1024
         total_size, mtime_ms = await _stat_local_source(local_src)
@@ -468,7 +556,7 @@ class _DirectHttpTransport:
             init_body["resume_id"] = resume_id
 
         st_code, parsed, raw_txt = await self._http_json_call(
-            "POST", "/v1/file/upload/init", init_body, eff_timeout, "file.put"
+            "POST", "/v1/file/upload/init", init_body, eff_timeout, "file.put", close_gen=close_gen
         )
         if st_code != 200 or parsed.get("err"):
             err = parsed.get("err") or {}
@@ -483,25 +571,48 @@ class _DirectHttpTransport:
                 op="file.put",
             )
 
-        upload_id = str(parsed.get("upload_id") or "")
-        resp_resume_id = str(parsed.get("resume_id") or upload_id)
-        offset = int(parsed.get("offset", 0))
-        if offset < 0 or (total_size is not None and offset > total_size):
+        upload_id = _validate_upload_id(parsed.get("upload_id"))
+        raw_resume_id = parsed.get("resume_id")
+        resp_resume_id = (
+            raw_resume_id if isinstance(raw_resume_id, str) and raw_resume_id else upload_id
+        )
+        raw_offset = parsed.get("offset", 0)
+        if (
+            not _is_strict_int(raw_offset)
+            or raw_offset < 0
+            or (total_size is not None and raw_offset > total_size)
+        ):
             raise OpsletError(
                 ErrorCode.BAD_REQUEST,
-                f"invalid initial upload offset from server: {offset}",
+                f"invalid initial upload offset from server: {raw_offset!r}",
                 op="file.put",
             )
-        seg_size = int(parsed.get("segment_size", req_seg_size)) or req_seg_size
+        offset = raw_offset
+        if "segment_size" not in parsed:
+            seg_size = req_seg_size
+        else:
+            raw_srv_seg_size = parsed["segment_size"]
+            if not _is_strict_int(raw_srv_seg_size) or raw_srv_seg_size <= 0:
+                raise OpsletError(
+                    ErrorCode.BAD_REQUEST,
+                    f"invalid segment_size from server: {raw_srv_seg_size!r}",
+                    op="file.put",
+                )
+            seg_size = raw_srv_seg_size
         if not seekable and seg_size > 16 * 1024 * 1024:
             seg_size = 16 * 1024 * 1024
 
         async def _abort_best_effort() -> None:
-            if not upload_id:
+            if not upload_id or self._http is None or self._close_gen != close_gen:
                 return
             try:
                 await self._http_json_call(
-                    "DELETE", f"/v1/file/upload/{quote(upload_id, safe='')}", None, 5.0, "file.put"
+                    "DELETE",
+                    f"/v1/file/upload/{quote(upload_id, safe='')}",
+                    None,
+                    5.0,
+                    "file.put",
+                    close_gen=close_gen,
                 )
             except Exception:
                 pass
@@ -526,14 +637,32 @@ class _DirectHttpTransport:
         ) -> int:
             last_err: BaseException | None = None
             for attempt in range(3):
+                if self._http is None or self._close_gen != close_gen:
+                    raise OpsletError(
+                        ErrorCode.INTERNAL_ERROR, "HTTP transport closed", op="file.put"
+                    )
                 if attempt > 0:
                     await asyncio.sleep(min(4.0, 0.5 * (1 << (attempt - 1))))
+                self._require_client("file.put", close_gen=close_gen)
                 try:
                     sc, p, rt = await self._put_http_segment(
-                        upload_id, seg_off, seg_len, seg_sha, hash_with_stream, make_iter, eff_timeout
+                        upload_id,
+                        seg_off,
+                        seg_len,
+                        seg_sha,
+                        hash_with_stream,
+                        make_iter,
+                        eff_timeout,
+                        close_gen=close_gen,
                     )
                 except (OpsletError, httpx.HTTPError) as exc:
                     last_err = exc
+                    if self._http is None or self._close_gen != close_gen:
+                        if isinstance(exc, OpsletError) and exc.code == ErrorCode.INTERNAL_ERROR:
+                            raise
+                        raise OpsletError(
+                            ErrorCode.INTERNAL_ERROR, "HTTP transport closed", op="file.put"
+                        ) from exc
                     if isinstance(exc, OpsletError) and exc.code not in (
                         ErrorCode.TIMEOUT,
                         ErrorCode.CHECKSUM_MISMATCH,
@@ -544,16 +673,16 @@ class _DirectHttpTransport:
                         raise
                     continue
                 if sc == 200 and not p.get("err"):
-                    new_off = int(p.get("offset", seg_off + seg_len))
-                    if new_off != seg_off + seg_len:
+                    raw_new_off = p.get("offset", seg_off + seg_len)
+                    if not _is_strict_int(raw_new_off) or raw_new_off != seg_off + seg_len:
                         raise OpsletError(
                             ErrorCode.INTERNAL_ERROR,
-                            f"unexpected upload offset: expected {seg_off + seg_len}, got {new_off}",
+                            f"unexpected upload offset: expected {seg_off + seg_len}, got {raw_new_off!r}",
                             op="file.put",
                         )
-                    return new_off
-                if sc == 409 and p.get("offset") is not None:
-                    srv_off = int(p["offset"])
+                    return raw_new_off
+                if sc == 409 and _is_strict_int(p.get("offset")):
+                    srv_off = p["offset"]
                     if srv_off == seg_off + seg_len:
                         return srv_off
                     if (
@@ -818,6 +947,7 @@ class _DirectHttpTransport:
                 commit_body,
                 eff_timeout,
                 "file.put",
+                close_gen=close_gen,
             )
             if cst != 200 or cparsed.get("err"):
                 err = cparsed.get("err") or {}
@@ -826,9 +956,13 @@ class _DirectHttpTransport:
                     str(err.get("msg", f"HTTP {cst}: {craw[:120]}")),
                     op="file.put",
                 )
-            return FileTransferResult(
-                size=int(cparsed.get("size", final_size)), resume_id=resp_resume_id
+            raw_commit_size = cparsed.get("size")
+            commit_size = (
+                raw_commit_size
+                if _is_strict_int(raw_commit_size) and raw_commit_size >= 0
+                else final_size
             )
+            return FileTransferResult(size=commit_size, resume_id=resp_resume_id)
         except BaseException as exc:
             if not resume_id or (isinstance(exc, OpsletError) and exc.code == ErrorCode.CONFLICT):
                 await _abort_best_effort()
@@ -848,10 +982,12 @@ class _DirectHttpTransport:
         expected_offset: int | None = None,
         expected_total: int | None = None,
         expected_mtime_ms: int | None = None,
+        close_gen: int | None = None,
     ) -> tuple[int, int, int | None, int | None]:
-        assert self._http is not None
         expected_status = 206 if range_header is not None else 200
+        eff_close_gen = self._close_gen if close_gen is None else close_gen
         for attempt in range(2):
+            client = self._require_client("file.get", close_gen=eff_close_gen)
             auth_hdrs, req_nonce = self._sign_http_headers(
                 "GET", "/v1/file", raw_query, EMPTY_SHA256_HEX
             )
@@ -860,7 +996,7 @@ class _DirectHttpTransport:
                 req_headers["Range"] = range_header
             retry_skew = False
             try:
-                async with self._http.stream(
+                async with client.stream(
                     "GET", url, headers=req_headers, timeout=eff_timeout
                 ) as resp:
                     if resp.status_code != expected_status:
@@ -972,6 +1108,7 @@ class _DirectHttpTransport:
                         cl = resp.headers.get("Content-Length")
                         expected_len = int(cl) if cl and cl.isascii() and cl.isdigit() else None
                         total_size = expected_len
+                        expected_range_len: int | None = None
                         if range_header is not None:
                             cr = resp.headers.get("Content-Range") or ""
                             m = re.match(
@@ -998,7 +1135,8 @@ class _DirectHttpTransport:
                                     f"unexpected Content-Range start: expected {expected_offset}, got {cr_start}",
                                     op="file.get",
                                 )
-                            if expected_len is not None and expected_len != (cr_end - cr_start + 1):
+                            expected_range_len = cr_end - cr_start + 1
+                            if expected_len is not None and expected_len != expected_range_len:
                                 raise OpsletError(
                                     ErrorCode.INTERNAL_ERROR,
                                     "Content-Length does not match Content-Range",
@@ -1034,18 +1172,21 @@ class _DirectHttpTransport:
                             )
                         expected_chunk_sha = signed_sha
 
+                        max_expected_len = (
+                            expected_len if expected_len is not None else expected_range_len
+                        )
                         body_hash = hashlib.sha256() if expected_chunk_sha else None
                         received = 0
                         try:
                             async for chunk in resp.aiter_bytes(chunk_size=65536):
                                 if chunk:
                                     if (
-                                        expected_len is not None
-                                        and received + len(chunk) > expected_len
+                                        max_expected_len is not None
+                                        and received + len(chunk) > max_expected_len
                                     ):
                                         raise OpsletError(
                                             ErrorCode.CHECKSUM_MISMATCH,
-                                            f"HTTP download exceeded Content-Length: expected {expected_len} bytes",
+                                            f"HTTP download exceeded expected length: expected {max_expected_len} bytes",
                                             op="file.get",
                                         )
                                     if body_hash is not None:
@@ -1067,15 +1208,33 @@ class _DirectHttpTransport:
                                 ErrorCode.TIMEOUT, "GET /v1/file timed out", op="file.get"
                             ) from exc
                         except httpx.RemoteProtocolError as exc:
+                            if self._http is not client or client.is_closed:
+                                raise OpsletError(
+                                    ErrorCode.INTERNAL_ERROR, "HTTP transport closed", op="file.get"
+                                ) from exc
                             raise OpsletError(
                                 ErrorCode.CHECKSUM_MISMATCH,
                                 f"truncated HTTP download: {exc}",
                                 op="file.get",
                             ) from exc
                         if expected_len is not None and received != expected_len:
+                            if self._http is not client or client.is_closed:
+                                raise OpsletError(
+                                    ErrorCode.INTERNAL_ERROR, "HTTP transport closed", op="file.get"
+                                )
                             raise OpsletError(
                                 ErrorCode.CHECKSUM_MISMATCH,
                                 f"truncated HTTP download: expected {expected_len} bytes, got {received}",
+                                op="file.get",
+                            )
+                        if expected_range_len is not None and received != expected_range_len:
+                            if self._http is not client or client.is_closed:
+                                raise OpsletError(
+                                    ErrorCode.INTERNAL_ERROR, "HTTP transport closed", op="file.get"
+                                )
+                            raise OpsletError(
+                                ErrorCode.CHECKSUM_MISMATCH,
+                                f"ranged HTTP download length mismatch: expected {expected_range_len} bytes, got {received}",
                                 op="file.get",
                             )
                         if body_hash is not None and expected_chunk_sha:
@@ -1090,6 +1249,12 @@ class _DirectHttpTransport:
                 raise OpsletError(
                     ErrorCode.TIMEOUT, "GET /v1/file timed out", op="file.get"
                 ) from exc
+            except (RuntimeError, httpx.HTTPError) as exc:
+                if self._http is not client or client.is_closed:
+                    raise OpsletError(
+                        ErrorCode.INTERNAL_ERROR, "HTTP transport closed", op="file.get"
+                    ) from exc
+                raise
             if retry_skew:
                 continue
         raise OpsletError(ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)", op="file.get")
@@ -1103,6 +1268,7 @@ class _DirectHttpTransport:
         on_progress: ProgressCallback | None,
         range_header: str | None = None,
     ) -> FileTransferResult:
+        close_gen = self._close_gen
         raw_query = f"path={quote(remote_path, safe='')}"
         full_path = f"{self._http_base_path}/v1/file" if self._http_base_path else "/v1/file"
         url = f"{full_path}?{raw_query}"
@@ -1120,6 +1286,7 @@ class _DirectHttpTransport:
                 progress_total=None,
                 eff_timeout=eff_timeout,
                 on_progress=on_progress,
+                close_gen=close_gen,
             )
             if status != 413:
                 if got_bytes == 0:
@@ -1141,10 +1308,17 @@ class _DirectHttpTransport:
                 got_total: int | None = None
                 got_mtime: int | None = None
                 for attempt in range(max_attempts):
+                    if self._http is None or self._close_gen != close_gen:
+                        raise OpsletError(
+                            ErrorCode.INTERNAL_ERROR, "HTTP transport closed", op="file.get"
+                        )
                     if attempt > 0:
                         await asyncio.sleep(min(4.0, 0.5 * (1 << (attempt - 1))))
+                        self._require_client("file.get", close_gen=close_gen)
                         if writer.is_seekable:
                             await asyncio.to_thread(writer.truncate_and_seek, offset)
+                    else:
+                        self._require_client("file.get", close_gen=close_gen)
                     try:
                         _, got_len, got_total, got_mtime = await self._fetch_http_get_once(
                             url,
@@ -1158,9 +1332,16 @@ class _DirectHttpTransport:
                             expected_offset=offset,
                             expected_total=total_file_size,
                             expected_mtime_ms=expected_mtime_ms,
+                            close_gen=close_gen,
                         )
                         break
                     except (OpsletError, httpx.HTTPError) as exc:
+                        if self._http is None or self._close_gen != close_gen:
+                            if isinstance(exc, OpsletError) and exc.code == ErrorCode.INTERNAL_ERROR:
+                                raise
+                            raise OpsletError(
+                                ErrorCode.INTERNAL_ERROR, "HTTP transport closed", op="file.get"
+                            ) from exc
                         if attempt + 1 >= max_attempts or (
                             isinstance(exc, OpsletError)
                             and exc.code

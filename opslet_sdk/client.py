@@ -15,7 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import websockets
 
-from ._http_transport import _DirectHttpTransport, _build_http_base
+from ._http_transport import _DirectHttpTransport, _build_http_base, _validate_task_id
 from ._mux import _PendingRpc, _StreamMux
 from ._task import (
     ExecResult,
@@ -347,7 +347,10 @@ class DirectClient:
 
             if self._connect_gen != gen:
                 raise OpsletError(ErrorCode.INTERNAL_ERROR, "client closed")
-            self._http_transport.open(self.url)
+            await self._http_transport.open(self.url)
+            if self._connect_gen != gen:
+                await self._http_transport.close()
+                raise OpsletError(ErrorCode.INTERNAL_ERROR, "client closed")
             self._active_transport = "http"
 
     async def close(self) -> None:
@@ -689,15 +692,14 @@ class DirectClient:
         offset: int = 0,
         limit: int = 32768,
     ) -> dict[str, Any]:
-        if not task_id:
-            raise OpsletError(ErrorCode.BAD_REQUEST, "task_id is required", op="exec.log")
+        valid_task_id = _validate_task_id(task_id, op="exec.log")
         offset, limit = _normalize_exec_log_args(offset, limit)
         await self.connect()
         if self._active_transport == "http":
-            return await self._http_transport.fetch_log(task_id, offset, limit)
+            return await self._http_transport.fetch_log(valid_task_id, offset, limit)
         return await self.rpc(
             "exec.log",
-            {"task_id": task_id, "offset": offset, "limit": limit},
+            {"task_id": valid_task_id, "offset": offset, "limit": limit},
         )
 
     async def exec(
@@ -819,8 +821,9 @@ class DirectClient:
                 if t is not None:
                     self._http_tasks.discard(t)
 
+            valid_task_id = _validate_task_id(data.get("task_id"), op="exec.run")
             task = RemoteTask(
-                task_id=str(data["task_id"]),
+                task_id=valid_task_id,
                 stream_id=int(data["stream_id"]),
                 rpc_fn=self.rpc,
                 on_stdout=on_stdout,
@@ -883,7 +886,7 @@ class DirectClient:
             mode=mode,
             overwrite=overwrite,
             chunk_size=eff_chunk_size,
-            segment_size=segment_size or DEFAULT_STREAM_SEGMENT_SIZE,
+            segment_size=DEFAULT_STREAM_SEGMENT_SIZE if segment_size is None else segment_size,
             window=window,
             resume_id=resume_id,
             ack_timeout=eff_timeout,
