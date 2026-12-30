@@ -316,13 +316,6 @@ def parse_auth_sig_ex(hdr_val: str | None) -> tuple[bool, str] | None:
     return None
 
 
-def parse_auth_sig(hdr_val: str | None) -> str | None:
-    parsed = parse_auth_sig_ex(hdr_val)
-    if parsed is None or parsed[0]:
-        return None
-    return parsed[1]
-
-
 def gen_nonce_hex() -> str:
     return secrets.token_bytes(SEC_NONCE_SIZE).hex()
 

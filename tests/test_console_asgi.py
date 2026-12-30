@@ -286,8 +286,8 @@ async def test_timeout_and_early_buffer_cleanup_zero_leaks(tmp_path: Path) -> No
     assert len(sess.pending_rpcs) == 0
     assert len(sess.staged_by_xfer) == 0
     assert len(sess.staged_by_stream) == 0
-    assert len(sess.early_frames) == 0
-    assert len(sess.early_events) == 0
+    assert len(sess.mux.early_frames) == 0
+    assert len(sess.mux.early_events) == 0
 
     # 3. get_file timeout cleans stream_receivers + deletes local .tmp
     async def _reply_get_init_only() -> None:
@@ -323,24 +323,24 @@ async def test_timeout_and_early_buffer_cleanup_zero_leaks(tmp_path: Path) -> No
     assert ei_get.value.code == ErrorCode.TIMEOUT
     assert not dst.exists()
     assert list(tmp_path.glob("*.tmp")) == []
-    assert len(sess.stream_receivers) == 0
-    assert len(sess.early_frames) == 0
-    assert len(sess.early_events) == 0
+    assert len(sess.mux.stream_receivers) == 0
+    assert len(sess.mux.early_frames) == 0
+    assert len(sess.mux.early_events) == 0
 
     # 4. Early frame/event buffers are bounded (<= 64 stream keys) even under flood
     for sid in range(1, 201):
         await hub._dispatch_frame(
             sess, Frame(kind=StreamKind.STDOUT, stream_id=sid, seq=0, payload=b"x")
         )
-        await hub._dispatch_event(
-            sess, Envelope.event("exec.exit", {"task_id": f"t-{sid}", "stream_id": sid, "exit_code": 0})
+        await sess.mux.dispatch_event(
+            Envelope.event("exec.exit", {"task_id": f"t-{sid}", "stream_id": sid, "exit_code": 0})
         )
-    assert len(sess.early_frames) <= 64
-    assert len(sess.early_events) <= 64
+    assert len(sess.mux.early_frames) <= 64
+    assert len(sess.mux.early_events) <= 64
 
     await hub.close()
-    assert len(sess.early_frames) == 0
-    assert len(sess.early_events) == 0
+    assert len(sess.mux.early_frames) == 0
+    assert len(sess.mux.early_events) == 0
 
 
 async def test_console_async_on_node_online_rpc_no_deadlock_and_close_cleanup(
@@ -634,7 +634,7 @@ async def test_console_ws_superseding_transport_switch_remove_and_stale_token() 
         )
         assert await hub.ensure_ws_online_notified(sess1, token=tok1) is False
         assert sess2.metadata["hostname"] == "host-2"
-        assert len(sess2.early_frames) == 0
+        assert len(sess2.mux.early_frames) == 0
 
         # Real WS2 reply still resolves cleanly
         assert (
@@ -909,7 +909,7 @@ async def test_sys_hello_rebind_async_close_ws_cleanup_and_legacy_ws_calls() -> 
         )
         assert hub.get_node("ws-rebind-py").online is True
         assert new_sess.metadata["hostname"] == "new-host"
-        assert len(new_sess.early_frames) == 0
+        assert len(new_sess.mux.early_frames) == 0
 
         # 2. Legacy calls without token remain backward-compatible
         legacy_sess, _legacy_tok = await hub.register_ws_connection(

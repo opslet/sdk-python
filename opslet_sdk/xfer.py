@@ -161,18 +161,6 @@ def _parse_optional_non_negative_int_field(data: dict[str, Any], key: str, op: s
     return val
 
 
-def validate_sha256_hex(value: str) -> str:
-    """Validate and normalize a 64-char hex SHA256 digest."""
-    s = value.strip().lower()
-    if len(s) != 64:
-        raise OpsletError(ErrorCode.BAD_REQUEST, "invalid sha256: expected 64 hex chars")
-    try:
-        bytes.fromhex(s)
-    except ValueError as exc:
-        raise OpsletError(ErrorCode.BAD_REQUEST, "invalid sha256: expected 64 hex chars") from exc
-    return s
-
-
 def hash_file_streaming(path: str | os.PathLike[str], chunk_size: int = 65536) -> tuple[int, str]:
     """Compute file size and SHA256 hex digest in streaming chunks."""
     h = hashlib.sha256()

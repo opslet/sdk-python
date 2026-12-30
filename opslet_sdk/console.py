@@ -199,11 +199,6 @@ class _NodeSession:
             on_fail_all=self._fail_staged,
         )
         self.pending_rpcs = self.mux.pending_rpcs
-        self.stream_tasks = self.mux.stream_tasks
-        self.stream_senders = self.mux.stream_senders
-        self.stream_receivers = self.mux.stream_receivers
-        self.early_frames = self.mux.early_frames
-        self.early_events = self.mux.early_events
 
     def _deliver_staged_event(self, env: Envelope) -> bool:
         data = env.data or {}
@@ -1867,9 +1862,6 @@ class ConsoleHub:
 
     async def _dispatch_frame(self, s: _NodeSession, frame: Frame) -> None:
         await s.mux.dispatch_frame(frame)
-
-    async def _dispatch_event(self, s: _NodeSession, env: Envelope) -> None:
-        await s.mux.dispatch_event(env)
 
     async def _flush_early(self, s: _NodeSession, stream_id: int) -> None:
         await s.mux.flush_early(stream_id)

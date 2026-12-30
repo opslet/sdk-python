@@ -320,7 +320,7 @@ async def test_direct_client_close_inside_ws_on_stdout_callback_completes_cleanl
         rpc_fn=client.rpc,
         on_stdout=_on_stdout,
     )
-    client._stream_tasks[7] = task
+    client._mux.stream_tasks[7] = task
 
     fake_ws = _FakeWs([pkt1, pkt2])
     client._ws = fake_ws

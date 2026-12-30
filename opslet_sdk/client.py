@@ -15,7 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import websockets
 
-from ._http_transport import _DirectHttpTransport, _build_http_base, _validate_task_id
+from ._http_transport import _DirectHttpTransport, _validate_task_id
 from ._mux import _PendingRpc, _StreamMux
 from ._task import (
     ExecResult,
@@ -180,11 +180,6 @@ class DirectClient:
         self._http_tasks: set[RemoteTask] = set()
         self._mux = _StreamMux(on_fail_all=self._fail_http_tasks)
         self._pending_rpcs = self._mux.pending_rpcs
-        self._stream_tasks = self._mux.stream_tasks
-        self._stream_senders = self._mux.stream_senders
-        self._stream_receivers = self._mux.stream_receivers
-        self._early_frames = self._mux.early_frames
-        self._early_events = self._mux.early_events
 
     def __repr__(self) -> str:
         return (
@@ -633,9 +628,6 @@ class DirectClient:
             _logger.debug("ignored malformed WS binary frame: %s", exc)
             return
         await self._mux.dispatch_frame(frame)
-
-    async def _flush_early(self, stream_id: int) -> None:
-        await self._mux.flush_early(stream_id)
 
     async def rpc(
         self,
