@@ -125,7 +125,9 @@ class _DirectHttpTransport:
 
     async def open(self, base_url: str) -> None:
         base_http = _build_http_base(base_url)
-        base_path = urlsplit(base_http).path.rstrip("/")
+        parts = urlsplit(base_http)
+        base_path = parts.path.rstrip("/")
+        base_origin = urlunsplit((parts.scheme, parts.netloc, "", "", ""))
         close_gen = self._close_gen
         while self._http is not None and self._close_gen == close_gen:
             prev = self._http
@@ -138,7 +140,7 @@ class _DirectHttpTransport:
             raise OpsletError(ErrorCode.INTERNAL_ERROR, "HTTP transport closed")
         self._http_base_path = base_path
         self._http = httpx.AsyncClient(
-            base_url=base_http,
+            base_url=base_origin,
             timeout=httpx.Timeout(self._default_timeout),
             verify=self._ssl_context if self._ssl_context is not None else True,
         )

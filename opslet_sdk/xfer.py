@@ -1539,6 +1539,7 @@ async def _put_file_via_stream(
     send_event_fn: SendEventFn,
     send_file_abort_fn: Callable[..., Awaitable[None]],
     ensure_connected_fn: Callable[[], Awaitable[None]] | None = None,
+    should_retry_fn: Callable[[], bool] | None = None,
 ) -> FileTransferResult:
     total_size, mtime_ms = await _stat_local_source(local_src)
     req_segment_size = _validate_segment_size(segment_size, DEFAULT_STREAM_SEGMENT_SIZE)
@@ -1555,13 +1556,22 @@ async def _put_file_via_stream(
             base_delay = min(30.0, 1.0 * (1 << min(consecutive_failures - 1, 5)))
             delay = max(0.05, min(base_delay, ack_timeout))
             await asyncio.sleep(delay)
+            if should_retry_fn is not None and not should_retry_fn():
+                closed_exc = OpsletError(ErrorCode.INTERNAL_ERROR, "client closed", op="file.put")
+                if cur_resume_id:
+                    await send_file_abort_fn("", 0, str(closed_exc), cur_resume_id)
+                raise closed_exc
             if ensure_connected_fn is not None:
                 try:
                     await ensure_connected_fn()
                 except BaseException as conn_exc:
                     last_exc = conn_exc
                     consecutive_failures += 1
-                    if not _is_recoverable_stream_error(conn_exc) or consecutive_failures >= eff_max_fails:
+                    if (
+                        (should_retry_fn is not None and not should_retry_fn())
+                        or not _is_recoverable_stream_error(conn_exc)
+                        or consecutive_failures >= eff_max_fails
+                    ):
                         if cur_resume_id:
                             await send_file_abort_fn(
                                 "",
@@ -1677,6 +1687,7 @@ async def _put_file_via_stream(
             can_retry = (
                 seekable
                 and bool(cur_resume_id)
+                and (should_retry_fn is None or should_retry_fn())
                 and not (snd is not None and snd._non_recoverable)
                 and consecutive_failures < max_fails
                 and _is_recoverable_stream_error(exc)
@@ -1715,6 +1726,7 @@ async def _get_file_via_stream(
     send_event_fn: SendEventFn | None,
     send_file_abort_fn: Callable[..., Awaitable[None]],
     ensure_connected_fn: Callable[[], Awaitable[None]] | None = None,
+    should_retry_fn: Callable[[], bool] | None = None,
 ) -> FileTransferResult:
     req_segment_size = _validate_segment_size(segment_size, DEFAULT_STREAM_SEGMENT_SIZE)
     writer = AtomicFileWriter.deferred(local_dst)
@@ -1736,6 +1748,8 @@ async def _get_file_via_stream(
                 base_delay = min(30.0, 1.0 * (1 << min(consecutive_failures - 1, 5)))
                 delay = max(0.05, min(base_delay, idle_timeout))
                 await asyncio.sleep(delay)
+                if should_retry_fn is not None and not should_retry_fn():
+                    raise OpsletError(ErrorCode.INTERNAL_ERROR, "client closed", op="file.get")
                 if ensure_connected_fn is not None:
                     try:
                         await ensure_connected_fn()
@@ -1743,7 +1757,8 @@ async def _get_file_via_stream(
                         last_exc = conn_exc
                         consecutive_failures += 1
                         if (
-                            not _is_recoverable_stream_error(conn_exc)
+                            (should_retry_fn is not None and not should_retry_fn())
+                            or not _is_recoverable_stream_error(conn_exc)
                             or consecutive_failures >= eff_max_fails
                         ):
                             raise
@@ -1753,6 +1768,8 @@ async def _get_file_via_stream(
                     expected_mtime_ms = None
                     negotiated_segment_size = None
                 await asyncio.to_thread(writer.truncate_and_seek, confirmed_offset)
+                if should_retry_fn is not None and not should_retry_fn():
+                    raise OpsletError(ErrorCode.INTERNAL_ERROR, "client closed", op="file.get")
 
             init_req: dict[str, Any] = {
                 "path": remote_path,
@@ -1891,6 +1908,7 @@ async def _get_file_via_stream(
                 can_retry = (
                     writer.is_seekable
                     and not writer.is_closed
+                    and (should_retry_fn is None or should_retry_fn())
                     and not (rcv is not None and rcv._non_recoverable)
                     and consecutive_failures < max_fails
                     and _is_recoverable_stream_error(exc)

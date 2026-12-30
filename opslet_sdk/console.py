@@ -681,11 +681,19 @@ class NodeHandle:
                     "local source file modified during reverse HTTP upload",
                     op="file.put",
                 )
-        remote_size = int(done_data.get("size", total_size))
+        raw_size = done_data.get("size")
+        if isinstance(raw_size, bool) or not isinstance(raw_size, int) or raw_size < 0:
+            raise OpsletError(
+                ErrorCode.BAD_REQUEST,
+                f"invalid file.done size: {raw_size!r}",
+                op="file.put",
+            )
+        remote_size = raw_size
         if remote_size != total_size:
             raise OpsletError(
                 ErrorCode.CHECKSUM_MISMATCH,
                 f"remote size mismatch: expected {total_size}, got {remote_size}",
+                op="file.put",
             )
         return FileTransferResult(
             size=remote_size,

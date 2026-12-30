@@ -171,6 +171,8 @@ class DirectClient:
             encrypt=self._encrypt,
         )
         self._ws: Any = None
+        self._connecting_task: asyncio.Task[Any] | None = None
+        self._connecting_ws: Any = None
         self._ws_sec: SecSession | None = None
         self._ws_reader: asyncio.Task[None] | None = None
         self._ws_send_lock = asyncio.Lock()
@@ -286,25 +288,52 @@ class DirectClient:
                 ws_url = _build_ws_url(self.url)
                 ws_ssl = self._ssl_context if urlsplit(ws_url).scheme.lower() == "wss" else None
                 ws: Any = None
+                conn_task: asyncio.Task[Any] | None = None
                 try:
-                    ws = await websockets.connect(
-                        ws_url,
-                        **_ws_connect_kwargs(
-                            {}, min(self.timeout, 10.0), ws_ssl, self._ws_ping_interval
-                        ),
-                    )
+                    async def _open_ws() -> Any:
+                        return await websockets.connect(
+                            ws_url,
+                            **_ws_connect_kwargs(
+                                {}, min(self.timeout, 10.0), ws_ssl, self._ws_ping_interval
+                            ),
+                        )
+
+                    conn_task = asyncio.create_task(_open_ws())
+                    self._connecting_task = conn_task
+                    ws = await conn_task
+                    if self._connecting_task is conn_task:
+                        self._connecting_task = None
+                    self._connecting_ws = ws
                     if self._connect_gen != gen:
                         raise OpsletError(ErrorCode.INTERNAL_ERROR, "client closed")
                     ws_sec = await self._ws_handshake(ws)
                     if self._connect_gen != gen:
                         ws_sec.reset()
                         raise OpsletError(ErrorCode.INTERNAL_ERROR, "client closed")
+                    if self._connecting_ws is ws:
+                        self._connecting_ws = None
                     self._ws = ws
                     self._ws_sec = ws_sec
                     self._active_transport = "ws"
                     self._ws_reader = asyncio.create_task(self._ws_read_loop(ws, ws_sec))
                     return
                 except BaseException as exc:
+                    if conn_task is not None:
+                        if self._connecting_task is conn_task:
+                            self._connecting_task = None
+                        if not conn_task.done():
+                            conn_task.cancel()
+                            try:
+                                await conn_task
+                            except BaseException:
+                                pass
+                        if ws is None and conn_task.done() and not conn_task.cancelled():
+                            try:
+                                ws = conn_task.result()
+                            except BaseException:
+                                pass
+                    if ws is not None and self._connecting_ws is ws:
+                        self._connecting_ws = None
                     if ws is not None and self._ws is not ws:
                         abort_transport = False
                         try:
@@ -326,11 +355,28 @@ class DirectClient:
                                             abort_fn()
                                         except Exception:
                                             pass
-                    if not isinstance(exc, Exception):
-                        raise
-                    if isinstance(exc, OpsletError) and (
-                        exc.code == ErrorCode.UNAUTHORIZED or self._connect_gen != gen
+                    if isinstance(exc, BaseException) and not isinstance(
+                        exc, (Exception, asyncio.CancelledError)
                     ):
+                        raise
+                    if isinstance(exc, asyncio.CancelledError):
+                        cur_task = asyncio.current_task()
+                        externally_cancelled = (
+                            cur_task is not None
+                            and getattr(cur_task, "cancelling", lambda: 0)() > 0
+                        )
+                        if externally_cancelled or self._connect_gen == gen:
+                            raise
+                        raise OpsletError(ErrorCode.INTERNAL_ERROR, "client closed") from exc
+                    if self._connect_gen != gen:
+                        if (
+                            isinstance(exc, OpsletError)
+                            and exc.code == ErrorCode.INTERNAL_ERROR
+                            and exc.msg == "client closed"
+                        ):
+                            raise
+                        raise OpsletError(ErrorCode.INTERNAL_ERROR, "client closed") from exc
+                    if isinstance(exc, OpsletError) and exc.code == ErrorCode.UNAUTHORIZED:
                         raise
                     if want == "ws":
                         status = getattr(getattr(exc, "response", None), "status_code", None)
@@ -358,6 +404,10 @@ class DirectClient:
 
     async def close(self) -> None:
         self._connect_gen += 1
+        conn_task = self._connecting_task
+        self._connecting_task = None
+        pending_ws = self._connecting_ws
+        self._connecting_ws = None
         ws = self._ws
         reader = self._ws_reader
         self._ws = None
@@ -365,6 +415,20 @@ class DirectClient:
         self._ws_reader = None
         self._active_transport = None
         self._fail_all_pending("client closed")
+        if conn_task is not None and not conn_task.done():
+            conn_task.cancel()
+        if pending_ws is not None and pending_ws is not ws:
+            transport = getattr(pending_ws, "transport", None)
+            abort_fn = getattr(transport, "abort", None) or getattr(transport, "close", None)
+            if callable(abort_fn):
+                try:
+                    abort_fn()
+                except Exception:
+                    pass
+            try:
+                await asyncio.wait_for(pending_ws.close(), timeout=0.2)
+            except Exception:
+                pass
         if ws is not None:
             try:
                 await ws.close()
@@ -453,8 +517,12 @@ class DirectClient:
         env = Envelope.event(op, data)
         await self._ws_send_text(env.to_json())
 
-    async def _ensure_ws_connected(self) -> None:
+    async def _ensure_ws_connected(self, expected_gen: int | None = None) -> None:
+        if expected_gen is not None and self._connect_gen != expected_gen:
+            raise OpsletError(ErrorCode.INTERNAL_ERROR, "client closed")
         await self.connect(force_ws=True)
+        if expected_gen is not None and self._connect_gen != expected_gen:
+            raise OpsletError(ErrorCode.INTERNAL_ERROR, "client closed")
         if self._active_transport != "ws" or self._ws is None:
             raise OpsletError(ErrorCode.INTERNAL_ERROR, "WebSocket not connected")
 
@@ -616,6 +684,21 @@ class DirectClient:
                 on_reply(out)
             return out
 
+        return await self._ws_rpc(op, data, timeout=eff_timeout, on_reply=on_reply)
+
+    async def _ws_rpc(
+        self,
+        op: str,
+        data: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+        on_reply: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        eff_timeout = self.timeout if timeout is None else timeout
+        env = Envelope.req(op, data or {}, msg_id=new_msg_id("py"))
+        wire = env.to_json()
+        if not (eff_timeout > 0):
+            raise OpsletError(ErrorCode.TIMEOUT, f"RPC '{op}' timed out", op=op)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + eff_timeout
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
@@ -638,6 +721,21 @@ class DirectClient:
             raise OpsletError(ErrorCode.TIMEOUT, f"RPC '{op}' timed out", op=op) from exc
         finally:
             self._pending_rpcs.pop(env.id, None)
+
+    async def _ws_rpc_for_gen(
+        self,
+        expected_gen: int,
+        op: str,
+        data: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+        on_reply: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        if self._connect_gen != expected_gen:
+            raise OpsletError(ErrorCode.INTERNAL_ERROR, "client closed", op=op)
+        if self._active_transport != "ws" or self._ws is None:
+            raise OpsletError(ErrorCode.INTERNAL_ERROR, "websocket not connected", op=op)
+        return await self._ws_rpc(op, data, timeout=timeout, on_reply=on_reply)
 
     async def info(self) -> dict[str, Any]:
         return await self.rpc("sys.info", {})
@@ -866,7 +964,10 @@ class DirectClient:
         eff_timeout = _resolve_timeout_sec(
             timeout, timeout_ms, max(self.timeout, 30.0), op="file.put"
         )
+        start_gen = self._connect_gen
         await self.connect()
+        if self._connect_gen != start_gen:
+            raise OpsletError(ErrorCode.INTERNAL_ERROR, "client closed", op="file.put")
         eff_chunk_size = _normalize_chunk_size(chunk_size)
         if self._active_transport == "http":
             return await self._http_transport.put_file(
@@ -891,11 +992,14 @@ class DirectClient:
             ack_timeout=eff_timeout,
             on_progress=on_progress,
             mux=self._mux,
-            rpc_fn=self.rpc,
+            rpc_fn=lambda op, d=None, *, timeout=None, on_reply=None: self._ws_rpc_for_gen(
+                start_gen, op, d, timeout=timeout, on_reply=on_reply
+            ),
             send_frame_fn=self._ws_send_frame,
             send_event_fn=self._send_control_event,
             send_file_abort_fn=self._send_file_abort,
-            ensure_connected_fn=self._ensure_ws_connected,
+            ensure_connected_fn=lambda: self._ensure_ws_connected(start_gen),
+            should_retry_fn=lambda: self._connect_gen == start_gen,
         )
 
     async def get_file(
@@ -915,7 +1019,10 @@ class DirectClient:
             timeout, timeout_ms, max(self.timeout, 30.0), op="file.get"
         )
         range_header = _format_byte_range(byte_range) if byte_range is not None else None
+        start_gen = self._connect_gen
         await self.connect()
+        if self._connect_gen != start_gen:
+            raise OpsletError(ErrorCode.INTERNAL_ERROR, "client closed", op="file.get")
         eff_chunk_size = _normalize_chunk_size(chunk_size)
         if self._active_transport == "http":
             return await self._http_transport.get_file(
@@ -940,9 +1047,12 @@ class DirectClient:
             idle_timeout=eff_timeout,
             on_progress=on_progress,
             mux=self._mux,
-            rpc_fn=self.rpc,
+            rpc_fn=lambda op, d=None, *, timeout=None, on_reply=None: self._ws_rpc_for_gen(
+                start_gen, op, d, timeout=timeout, on_reply=on_reply
+            ),
             send_ack_fn=self._ws_send_frame,
             send_event_fn=self._send_control_event,
             send_file_abort_fn=self._send_file_abort,
-            ensure_connected_fn=self._ensure_ws_connected,
+            ensure_connected_fn=lambda: self._ensure_ws_connected(start_gen),
+            should_retry_fn=lambda: self._connect_gen == start_gen,
         )
