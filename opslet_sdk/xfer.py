@@ -6,16 +6,20 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import hmac
 import inspect
 import os
+import socket
+import ssl
 import tempfile
 import threading
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterable, Awaitable, BinaryIO, Callable
+from websockets.exceptions import InvalidURI, WebSocketException
 
 from .protocol import (
     ErrorCode,
@@ -72,8 +76,89 @@ async def _invoke_progress(
         await res
 
 
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
 def _normalize_chunk_size(chunk_size: int) -> int:
     return max(4096, min(65536, int(chunk_size)))
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_segment_size(raw: Any, fallback: int = DEFAULT_STREAM_SEGMENT_SIZE) -> int:
+    if raw is None:
+        return fallback
+    if not _is_strict_int(raw) or raw <= 0:
+        raise OpsletError(
+            ErrorCode.BAD_REQUEST,
+            "invalid segment_size: expected positive integer",
+        )
+    return max(65536, raw)
+
+
+def _validate_ack_interval(raw: Any, fallback: int = 1) -> int:
+    if raw is None:
+        return fallback
+    if not _is_strict_int(raw) or raw <= 0:
+        raise OpsletError(
+            ErrorCode.BAD_REQUEST,
+            "invalid ack_interval: expected positive integer",
+        )
+    return raw
+
+
+def _validate_start_offset(raw: Any) -> int:
+    if raw is None:
+        return 0
+    if not _is_strict_int(raw) or raw < 0:
+        raise OpsletError(
+            ErrorCode.BAD_REQUEST,
+            "invalid start_offset: expected non-negative integer",
+        )
+    return raw
+
+
+def _validate_xfer_id(raw: Any, op: str) -> str:
+    if not isinstance(raw, str) or not raw:
+        raise OpsletError(ErrorCode.BAD_REQUEST, f"invalid xfer_id in {op} reply", op=op)
+    return raw
+
+
+def _validate_stream_id(raw: Any, mux: _StreamMux, op: str) -> int:
+    if not _is_strict_int(raw) or raw <= 0 or raw > 0xFFFFFFFF:
+        raise OpsletError(ErrorCode.BAD_REQUEST, f"invalid stream_id in {op} reply", op=op)
+    if mux.has_stream_consumer(raw):
+        raise OpsletError(ErrorCode.CONFLICT, f"duplicate stream_id: {raw}", op=op)
+    return raw
+
+
+def _parse_positive_int_field(data: dict[str, Any], key: str, fallback: int, op: str) -> int:
+    if key not in data:
+        return fallback
+    val = data[key]
+    if not _is_strict_int(val) or val <= 0:
+        raise OpsletError(ErrorCode.BAD_REQUEST, f"invalid {key} in {op} reply", op=op)
+    return val
+
+
+def _parse_non_negative_int_field(data: dict[str, Any], key: str, fallback: int, op: str) -> int:
+    if key not in data:
+        return fallback
+    val = data[key]
+    if not _is_strict_int(val) or val < 0:
+        raise OpsletError(ErrorCode.BAD_REQUEST, f"invalid {key} in {op} reply", op=op)
+    return val
+
+
+def _parse_optional_non_negative_int_field(data: dict[str, Any], key: str, op: str) -> int | None:
+    if key not in data:
+        return None
+    val = data[key]
+    if not _is_strict_int(val) or val < 0:
+        raise OpsletError(ErrorCode.BAD_REQUEST, f"invalid {key} in {op} reply", op=op)
+    return val
 
 
 def validate_sha256_hex(value: str) -> str:
@@ -290,6 +375,10 @@ class AtomicFileWriter:
     def is_seekable(self) -> bool:
         return self._final_path is not None
 
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
     def _ensure_open(self) -> None:
         if self._final_path is None or self._fp is not None:
             return
@@ -413,9 +502,9 @@ class SlidingWindowSender:
         self.stream_id = stream_id
         self.xfer_id = xfer_id
         self.chunk_size = _normalize_chunk_size(chunk_size)
-        self.segment_size = max(65536, int(segment_size))
+        self.segment_size = _validate_segment_size(segment_size, DEFAULT_STREAM_SEGMENT_SIZE)
         self.window = max(1, int(window))
-        self.start_offset = max(0, int(start_offset))
+        self.start_offset = _validate_start_offset(start_offset)
         self.confirmed_offset = self.start_offset
         self._send_event = send_event
         self.ack_timeout = ack_timeout
@@ -428,6 +517,7 @@ class SlidingWindowSender:
         self._done_future: asyncio.Future[dict[str, Any]] = self._loop.create_future()
         self._done_future.add_done_callback(_consume_future_exc)
         self._error: OpsletError | None = None
+        self._non_recoverable = False
         self.remote_done = False
         self.remote_aborted = False
 
@@ -514,8 +604,17 @@ class SlidingWindowSender:
         source_mtime_ms: int = 0,
         on_progress: ProgressCallback | None = None,
     ) -> FileTransferResult:
+        self._non_recoverable = False
         if self._error is not None:
             raise self._error
+
+        async def _run_local_io(fn: Callable[..., Any], *args: Any) -> Any:
+            try:
+                return await asyncio.to_thread(fn, *args)
+            except BaseException:
+                self._non_recoverable = True
+                raise
+
         sent_bytes = self.start_offset
         seg_idx = self.start_offset // self.segment_size
         seg_start = self.start_offset
@@ -561,11 +660,21 @@ class SlidingWindowSender:
                     seg_bytes = 0
                     seg_hash = hashlib.sha256()
             if chunk or is_eof:
-                await _invoke_progress(on_progress, sent_bytes, total_size)
+                try:
+                    await _invoke_progress(on_progress, sent_bytes, total_size)
+                except BaseException:
+                    self._non_recoverable = True
+                    raise
 
         if isinstance(local_src, (bytes, bytearray)):
             raw = bytes(local_src)
             total_size = len(raw) if total_size is None else total_size
+            if self.start_offset > len(raw):
+                raise OpsletError(
+                    ErrorCode.BAD_REQUEST,
+                    f"resume offset {self.start_offset} exceeds source size {len(raw)}",
+                    op="file.put",
+                )
             if not raw or self.start_offset >= len(raw):
                 await _emit_chunk(b"", True)
             else:
@@ -577,6 +686,12 @@ class SlidingWindowSender:
                     await _emit_chunk(raw[pos:end], end >= n)
                     pos = end
         elif is_async_byte_source(local_src):
+            if self.start_offset > 0:
+                raise OpsletError(
+                    ErrorCode.BAD_REQUEST,
+                    f"cannot resume non-seekable upload source at offset {self.start_offset}",
+                    op="file.put",
+                )
             pending = bytearray()
             emitted_any = False
             async for raw_part in local_src:  # type: ignore[union-attr]
@@ -607,11 +722,17 @@ class SlidingWindowSender:
                 if not emitted_any and seg_bytes == 0 and sent_bytes == self.start_offset:
                     await _emit_chunk(b"", True)
         elif isinstance(local_src, (str, os.PathLike)):
-            fp: BinaryIO = await asyncio.to_thread(open, local_src, "rb")
+            fp: BinaryIO = await _run_local_io(open, local_src, "rb")
             try:
-                st0 = await asyncio.to_thread(os.fstat, fp.fileno())
+                st0 = await _run_local_io(os.fstat, fp.fileno())
                 file_len = total_size if total_size is not None else int(st0.st_size)
                 total_size = file_len
+                if self.start_offset > file_len:
+                    raise OpsletError(
+                        ErrorCode.BAD_REQUEST,
+                        f"resume offset {self.start_offset} exceeds source size {file_len}",
+                        op="file.put",
+                    )
                 if file_len == 0 or self.start_offset >= file_len:
                     if int(st0.st_size) != file_len or (
                         source_mtime_ms > 0
@@ -625,11 +746,11 @@ class SlidingWindowSender:
                     await _emit_chunk(b"", True)
                 else:
                     if self.start_offset > 0:
-                        await asyncio.to_thread(fp.seek, self.start_offset)
+                        await _run_local_io(fp.seek, self.start_offset)
                     file_pos = self.start_offset
                     while file_pos < file_len:
                         want = min(self.chunk_size, self.segment_size - seg_bytes, file_len - file_pos)
-                        part = await asyncio.to_thread(fp.read, want)
+                        part = await _run_local_io(fp.read, want)
                         if not part:
                             raise OpsletError(
                                 ErrorCode.CONFLICT,
@@ -639,7 +760,7 @@ class SlidingWindowSender:
                         file_pos += len(part)
                         is_eof = file_pos >= file_len
                         if is_eof:
-                            st_end = await asyncio.to_thread(os.fstat, fp.fileno())
+                            st_end = await _run_local_io(os.fstat, fp.fileno())
                             if int(st_end.st_size) != file_len or (
                                 source_mtime_ms > 0
                                 and int(st_end.st_mtime_ns // 1_000_000) != source_mtime_ms
@@ -659,6 +780,12 @@ class SlidingWindowSender:
                     except (OSError, RuntimeError):
                         pass
         else:
+            if self.start_offset > 0:
+                raise OpsletError(
+                    ErrorCode.BAD_REQUEST,
+                    f"cannot resume non-seekable upload source at offset {self.start_offset}",
+                    op="file.put",
+                )
             fp_obj: BinaryIO = local_src  # type: ignore[assignment]
             cur = await asyncio.to_thread(fp_obj.read, min(self.chunk_size, self.segment_size))
             if not cur:
@@ -681,7 +808,12 @@ class SlidingWindowSender:
             raise OpsletError(ErrorCode.TIMEOUT, "timed out waiting for file.done") from exc
 
         remote_size = done_data.get("size")
-        if remote_size is not None and int(remote_size) != sent_bytes:
+        if not _is_strict_int(remote_size) or remote_size < 0:
+            raise OpsletError(
+                ErrorCode.BAD_REQUEST,
+                "invalid or missing size in file.done event",
+            )
+        if remote_size != sent_bytes:
             raise OpsletError(
                 ErrorCode.CHECKSUM_MISMATCH,
                 f"remote size mismatch: expected {sent_bytes}, got {remote_size}",
@@ -731,9 +863,9 @@ class StreamFileReceiver:
         self.xfer_id = xfer_id
         self.expected_size = expected_size
         self.expected_mtime_ms = expected_mtime_ms
-        self.segment_size = max(65536, int(segment_size))
-        self.ack_interval = max(1, int(ack_interval))
-        self.confirmed_offset = max(0, int(start_offset))
+        self.segment_size = _validate_segment_size(segment_size, DEFAULT_STREAM_SEGMENT_SIZE)
+        self.ack_interval = _validate_ack_interval(ack_interval, 1)
+        self.confirmed_offset = _validate_start_offset(start_offset)
         self._send_ack = send_ack
         self._send_event = send_event
         self._on_progress = on_progress
@@ -769,7 +901,11 @@ class StreamFileReceiver:
         self._finished: asyncio.Future[FileTransferResult] = self._loop.create_future()
         self._finished.add_done_callback(_consume_future_exc)
         self._committing = False
+        self._aborting_err: BaseException | None = None
+        self._non_recoverable = False
         self._pending_tasks: set[asyncio.Task[None]] = set()
+        self._fail_task: asyncio.Task[None] | None = None
+        self._commit_task: asyncio.Task[FileTransferResult] | None = None
 
     def _cancel_ack_timer(self) -> None:
         if self._ack_timer is not None:
@@ -781,16 +917,79 @@ class StreamFileReceiver:
         self._pending_tasks.add(task)
         task.add_done_callback(self._pending_tasks.discard)
 
-    def _fail(self, err: OpsletError) -> None:
-        self._cancel_ack_timer()
+    def _cancel_pending_tasks(self) -> None:
+        try:
+            current = asyncio.current_task(self._loop)
+        except RuntimeError:
+            current = None
         for t in list(self._pending_tasks):
-            if not t.done():
+            if t is not current and not t.done():
                 t.cancel()
-        if self._auto_abort_writer:
-            self._writer.abort()
-        if not self._finished.done():
-            self._finished.set_exception(err)
+
+    async def _fail_locked(self, err: BaseException) -> None:
+        if self._finished.done():
+            return
+        commit_task = self._commit_task
+        if commit_task is not None:
+            try:
+                res = await asyncio.shield(commit_task)
+            except Exception as commit_exc:
+                self._commit_task = None
+                self._non_recoverable = True
+                err = commit_exc
+            else:
+                self._commit_task = None
+                res.xfer_id = self.xfer_id
+                if not self._finished.done():
+                    self._finished.set_result(res)
+                self._activity.set()
+                return
+        if self._aborting_err is None:
+            self._aborting_err = err
+        self._cancel_ack_timer()
+        try:
+            current = asyncio.current_task(self._loop)
+        except RuntimeError:
+            current = None
+        if current is not None:
+            self._pending_tasks.discard(current)
+        self._cancel_pending_tasks()
+        try:
+            if self._auto_abort_writer:
+                await asyncio.to_thread(self._writer.abort)
+        except Exception:
+            pass
+        finally:
+            if not self._finished.done():
+                self._finished.set_exception(err)
+            self._activity.set()
+
+    def _fail_external(self, err: BaseException) -> None:
+        if self._finished.done() or self._aborting_err is not None:
+            return
+        self._aborting_err = err
+        self._cancel_ack_timer()
+        self._cancel_pending_tasks()
         self._activity.set()
+        if self._loop.is_closed() or not self._loop.is_running():
+            if self._auto_abort_writer:
+                self._writer.abort()
+            if not self._finished.done():
+                self._finished.set_exception(err)
+            return
+
+        async def _run_fail() -> None:
+            try:
+                if self._finished.done():
+                    return
+                async with self._lock:
+                    await self._fail_locked(err)
+            finally:
+                if self._fail_task is asyncio.current_task():
+                    self._fail_task = None
+
+        self._fail_task = self._loop.create_task(_run_fail())
+        self._fail_task.add_done_callback(_consume_future_exc)
 
     async def _flush_ack_locked(self, is_eof: bool) -> None:
         self._cancel_ack_timer()
@@ -809,18 +1008,22 @@ class StreamFileReceiver:
 
     def _on_ack_timer(self) -> None:
         self._ack_timer = None
-        if self._finished.done():
+        if self._finished.done() or self._aborting_err is not None:
             return
 
         async def _flush() -> None:
             async with self._lock:
-                if not self._finished.done():
+                if not self._finished.done() and self._aborting_err is None:
                     try:
                         await self._flush_ack_locked(False)
                     except Exception as exc:
-                        self._fail(
-                            OpsletError(ErrorCode.INTERNAL_ERROR, f"failed to flush FILE_ACK: {exc}")
-                        )
+                        if self._aborting_err is None:
+                            await self._fail_locked(
+                                OpsletError(
+                                    ErrorCode.INTERNAL_ERROR,
+                                    f"failed to flush FILE_ACK: {exc}",
+                                )
+                            )
 
         self._spawn_task(_flush())
 
@@ -840,7 +1043,7 @@ class StreamFileReceiver:
         )
 
     async def _try_verify_segment_locked(self) -> None:
-        while not self._finished.done():
+        while not self._finished.done() and self._aborting_err is None:
             comp = self._completed_segs.get(self._seg_idx)
             pend = self._pending_seg_hashes.get(self._seg_idx)
             if comp is None or pend is None:
@@ -851,7 +1054,7 @@ class StreamFileReceiver:
                 or pend.eof != comp.eof
                 or not hmac.compare_digest(comp.sha256, pend.sha256.lower())
             ):
-                self._fail(
+                await self._fail_locked(
                     OpsletError(
                         ErrorCode.CHECKSUM_MISMATCH,
                         f"segment {self._seg_idx} SHA-256 mismatch",
@@ -862,14 +1065,18 @@ class StreamFileReceiver:
             try:
                 await asyncio.to_thread(self._writer.flush)
             except Exception as exc:
-                self._fail(OpsletError(ErrorCode.INTERNAL_ERROR, f"disk flush error: {exc}"))
+                self._non_recoverable = True
+                await self._fail_locked(exc)
+                return
+
+            if self._finished.done() or self._aborting_err is not None:
                 return
 
             self._completed_segs.pop(self._seg_idx, None)
             self._pending_seg_hashes.pop(self._seg_idx, None)
             self.confirmed_offset = comp.offset + comp.length
             if comp.eof and self.expected_size is not None and self.confirmed_offset != self.expected_size:
-                self._fail(
+                await self._fail_locked(
                     OpsletError(
                         ErrorCode.CHECKSUM_MISMATCH,
                         f"size mismatch: expected {self.expected_size}, got {self.confirmed_offset}",
@@ -890,20 +1097,28 @@ class StreamFileReceiver:
                 except Exception:
                     pass
 
+            if self._finished.done() or self._aborting_err is not None:
+                return
+
             self._seg_idx += 1
             if comp.eof:
                 try:
                     await self._send_eof_ack_locked()
                 except Exception as exc:
-                    self._fail(
-                        OpsletError(ErrorCode.INTERNAL_ERROR, f"failed to send final FILE_ACK: {exc}")
-                    )
+                    if self._aborting_err is None:
+                        await self._fail_locked(
+                            OpsletError(
+                                ErrorCode.INTERNAL_ERROR,
+                                f"failed to send final FILE_ACK: {exc}",
+                            )
+                        )
                     return
         await self._complete_locked()
 
     async def _complete_locked(self) -> None:
         if (
             self._finished.done()
+            or self._aborting_err is not None
             or self._committing
             or not self._eof_received
             or self._done_data is None
@@ -913,7 +1128,7 @@ class StreamFileReceiver:
         ):
             return
         if self.expected_size is not None and self._writer.bytes_written != self.expected_size:
-            self._fail(
+            await self._fail_locked(
                 OpsletError(
                     ErrorCode.CHECKSUM_MISMATCH,
                     f"size mismatch: expected {self.expected_size}, got {self._writer.bytes_written}",
@@ -927,7 +1142,7 @@ class StreamFileReceiver:
             and done_mtime > 0
             and done_mtime != self.expected_mtime_ms
         ):
-            self._fail(
+            await self._fail_locked(
                 OpsletError(
                     ErrorCode.CONFLICT,
                     "remote file modified during transfer",
@@ -936,32 +1151,73 @@ class StreamFileReceiver:
             return
         self._committing = True
         self._cancel_ack_timer()
+        self._activity.set()
+        commit_task = self._loop.create_task(asyncio.to_thread(self._writer.commit))
+        commit_task.add_done_callback(_consume_future_exc)
+        self._commit_task = commit_task
         try:
-            res = await asyncio.to_thread(self._writer.commit)
+            res = await asyncio.shield(commit_task)
+            self._commit_task = None
             res.xfer_id = self.xfer_id
             if not self._finished.done():
                 self._finished.set_result(res)
             self._activity.set()
         except asyncio.CancelledError:
-            if self._auto_abort_writer:
-                self._writer.abort()
+            self._fail_external(OpsletError(ErrorCode.INTERNAL_ERROR, "transfer cancelled"))
             raise
-        except OpsletError as exc:
-            self._fail(exc)
         except Exception as exc:
-            self._fail(OpsletError(ErrorCode.INTERNAL_ERROR, str(exc)))
+            self._commit_task = None
+            self._non_recoverable = True
+            await self._fail_locked(exc)
 
     async def on_chunk(self, frame: Frame) -> None:
         async with self._lock:
-            if self._finished.done():
+            if self._finished.done() or self._aborting_err is not None:
                 return
             self._activity.set()
+            if frame.kind != StreamKind.FILE_CHUNK:
+                if self._send_ack is not None:
+                    try:
+                        await self._send_ack(
+                            Frame(
+                                kind=StreamKind.FILE_ACK,
+                                stream_id=self.stream_id,
+                                seq=frame.seq,
+                                flags=FLAG_ERR,
+                            )
+                        )
+                    except Exception:
+                        pass
+                await self._fail_locked(
+                    OpsletError(
+                        ErrorCode.BAD_REQUEST,
+                        f"unexpected frame kind: expected FILE_CHUNK, got {frame.kind}",
+                    )
+                )
+                return
             if frame.is_err:
-                self._fail(
+                await self._fail_locked(
                     OpsletError(
                         ErrorCode.INTERNAL_ERROR,
                         frame.payload.decode("utf-8", errors="replace") or "stream error",
                     )
+                )
+                return
+            if self._eof_received:
+                if self._send_ack is not None:
+                    try:
+                        await self._send_ack(
+                            Frame(
+                                kind=StreamKind.FILE_ACK,
+                                stream_id=self.stream_id,
+                                seq=frame.seq,
+                                flags=FLAG_ERR,
+                            )
+                        )
+                    except Exception:
+                        pass
+                await self._fail_locked(
+                    OpsletError(ErrorCode.BAD_REQUEST, "chunk received after EOF")
                 )
                 return
             if frame.seq != self._expected_seq:
@@ -977,7 +1233,7 @@ class StreamFileReceiver:
                         )
                     except Exception:
                         pass
-                self._fail(
+                await self._fail_locked(
                     OpsletError(
                         ErrorCode.BAD_REQUEST,
                         f"out-of-order chunk seq: expected {self._expected_seq}, got {frame.seq}",
@@ -985,7 +1241,7 @@ class StreamFileReceiver:
                 )
                 return
             if len(self._completed_segs) >= _MAX_PENDING_SEG_HASHES:
-                self._fail(
+                await self._fail_locked(
                     OpsletError(
                         ErrorCode.BAD_REQUEST,
                         "too many unverified completed segments pending hash",
@@ -993,7 +1249,7 @@ class StreamFileReceiver:
                 )
                 return
             if frame.payload and self._rx_seg_bytes + len(frame.payload) > self.segment_size:
-                self._fail(
+                await self._fail_locked(
                     OpsletError(ErrorCode.BAD_REQUEST, "chunk crosses segment boundary")
                 )
                 return
@@ -1003,7 +1259,7 @@ class StreamFileReceiver:
                     self.expected_size is not None
                     and self._writer.bytes_written + len(frame.payload) > self.expected_size
                 ):
-                    self._fail(
+                    await self._fail_locked(
                         OpsletError(
                             ErrorCode.CHECKSUM_MISMATCH,
                             f"size exceeded: expected {self.expected_size}, got {self._writer.bytes_written + len(frame.payload)}",
@@ -1013,7 +1269,10 @@ class StreamFileReceiver:
                 try:
                     await asyncio.to_thread(self._writer.write, frame.payload)
                 except Exception as exc:
-                    self._fail(OpsletError(ErrorCode.INTERNAL_ERROR, f"disk write error: {exc}"))
+                    self._non_recoverable = True
+                    await self._fail_locked(exc)
+                    return
+                if self._finished.done() or self._aborting_err is not None:
                     return
                 self._seg_hash.update(frame.payload)
                 self._rx_seg_bytes += len(frame.payload)
@@ -1024,15 +1283,11 @@ class StreamFileReceiver:
                     self._on_progress, self._writer.bytes_written, self.expected_size
                 )
             except Exception as exc:
-                err = (
-                    exc
-                    if isinstance(exc, OpsletError)
-                    else OpsletError(ErrorCode.INTERNAL_ERROR, f"on_progress error: {exc}")
-                )
-                self._fail(err)
+                self._non_recoverable = True
+                await self._fail_locked(exc)
                 return
 
-            if self._finished.done():
+            if self._finished.done() or self._aborting_err is not None:
                 return
 
             seg_completed = self._rx_seg_bytes >= self.segment_size or frame.is_eof
@@ -1059,10 +1314,17 @@ class StreamFileReceiver:
                             STREAM_ACK_DELAY_SEC, self._on_ack_timer
                         )
                 except Exception as exc:
-                    self._fail(
-                        OpsletError(ErrorCode.INTERNAL_ERROR, f"failed to send FILE_ACK: {exc}")
-                    )
+                    if self._aborting_err is None:
+                        await self._fail_locked(
+                            OpsletError(
+                                ErrorCode.INTERNAL_ERROR,
+                                f"failed to send FILE_ACK: {exc}",
+                            )
+                        )
                     return
+
+            if self._finished.done() or self._aborting_err is not None:
+                return
 
             if frame.is_eof:
                 self._eof_received = True
@@ -1070,18 +1332,46 @@ class StreamFileReceiver:
                 await self._try_verify_segment_locked()
 
     async def on_seg_hash(self, data: dict[str, Any]) -> None:
-        if self._finished.done():
+        if self._finished.done() or self._aborting_err is not None:
             return
         self._activity.set()
         async with self._lock:
-            if self._finished.done():
+            if self._finished.done() or self._aborting_err is not None:
                 return
-            seg_idx = _safe_int(data.get("seg_idx"), -1)
-            offset = _safe_int(data.get("offset"), -1)
-            length = _safe_int(data.get("len"), -1)
-            sha = str(data.get("sha256") or "")
-            eof = bool(data.get("eof", False))
-            if seg_idx < 0 or offset < 0 or length < 0 or len(sha) != 64:
+            raw_seg_idx = data.get("seg_idx")
+            raw_offset = data.get("offset")
+            raw_len = data.get("len")
+            raw_sha = data.get("sha256")
+            has_eof = "eof" in data
+            raw_eof = data.get("eof")
+            if (
+                not _is_strict_int(raw_seg_idx)
+                or raw_seg_idx < 0
+                or not _is_strict_int(raw_offset)
+                or raw_offset < 0
+                or not _is_strict_int(raw_len)
+                or raw_len < 0
+                or not isinstance(raw_sha, str)
+                or len(raw_sha) != 64
+                or not all(c in _HEX_DIGITS for c in raw_sha)
+                or (has_eof and not isinstance(raw_eof, bool))
+            ):
+                await self._fail_locked(
+                    OpsletError(ErrorCode.BAD_REQUEST, "malformed file.seg.hash event")
+                )
+                return
+            seg_idx = raw_seg_idx
+            offset = raw_offset
+            length = raw_len
+            sha = raw_sha
+            eof = raw_eof if has_eof else False
+            if length > self.segment_size or (
+                self.expected_size is not None
+                and (offset > self.expected_size or length > self.expected_size - offset)
+            ):
+                await self._fail_locked(
+                    OpsletError(ErrorCode.BAD_REQUEST, "malformed file.seg.hash event")
+                )
                 return
             if seg_idx < self._seg_idx:
                 return
@@ -1089,7 +1379,7 @@ class StreamFileReceiver:
                 seg_idx not in self._pending_seg_hashes
                 and len(self._pending_seg_hashes) >= _MAX_PENDING_SEG_HASHES
             ):
-                self._fail(
+                await self._fail_locked(
                     OpsletError(ErrorCode.BAD_REQUEST, "too many pending segment hashes")
                 )
                 return
@@ -1100,11 +1390,11 @@ class StreamFileReceiver:
 
     async def on_done(self, data: dict[str, Any]) -> None:
         self.remote_done = True
-        if self._finished.done():
+        if self._finished.done() or self._aborting_err is not None:
             return
         self._activity.set()
         async with self._lock:
-            if self._finished.done():
+            if self._finished.done() or self._aborting_err is not None:
                 return
             self._done_data = data
             await self._complete_locked()
@@ -1117,6 +1407,9 @@ class StreamFileReceiver:
                 t.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        fail_task = self._fail_task
+        if fail_task is not None and not fail_task.done():
+            await asyncio.gather(fail_task, return_exceptions=True)
         async with self._lock:
             pass
 
@@ -1124,42 +1417,66 @@ class StreamFileReceiver:
         self.remote_aborted = True
         code = _safe_int(data.get("code"), ErrorCode.INTERNAL_ERROR)
         reason = str(data.get("reason", "transfer aborted"))
-        self._fail(OpsletError(code, reason, op="file.abort"))
+        self._fail_external(OpsletError(code, reason, op="file.abort"))
 
     def on_disconnect(self, reason: str = "connection closed during file transfer") -> None:
-        self._fail(OpsletError(ErrorCode.INTERNAL_ERROR, reason))
+        self._fail_external(OpsletError(ErrorCode.INTERNAL_ERROR, reason))
 
     def abort(self, reason: str = "transfer cancelled") -> None:
-        self._fail(OpsletError(ErrorCode.INTERNAL_ERROR, reason))
+        self._fail_external(OpsletError(ErrorCode.INTERNAL_ERROR, reason))
 
     async def wait(self) -> FileTransferResult:
         try:
             while not self._finished.done():
-                self._activity.clear()
-                wait_task = asyncio.create_task(self._activity.wait())
-                done, _ = await asyncio.wait(
-                    {self._finished, wait_task},
-                    timeout=self._idle_timeout,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if not wait_task.done():
-                    wait_task.cancel()
-                    try:
-                        await wait_task
-                    except asyncio.CancelledError:
-                        pass
-                if not done and not self._finished.done():
-                    self._fail(OpsletError(ErrorCode.TIMEOUT, "file transfer idle timeout"))
+                if self._committing or self._aborting_err is not None:
                     break
-            return await self._finished
-        except BaseException:
-            self._cancel_ack_timer()
-            for t in list(self._pending_tasks):
-                if not t.done():
-                    t.cancel()
-            if self._auto_abort_writer:
-                self._writer.abort()
+                self._activity.clear()
+                if self._finished.done() or self._committing or self._aborting_err is not None:
+                    break
+                wait_task = asyncio.create_task(self._activity.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        {self._finished, wait_task},
+                        timeout=self._idle_timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    if not wait_task.done():
+                        wait_task.cancel()
+                        try:
+                            await wait_task
+                        except asyncio.CancelledError:
+                            pass
+                if not done and not self._finished.done():
+                    if self._committing:
+                        break
+                    self._fail_external(
+                        OpsletError(ErrorCode.TIMEOUT, "file transfer idle timeout")
+                    )
+                    break
+            return await asyncio.shield(self._finished)
+        except asyncio.CancelledError:
+            self._fail_external(OpsletError(ErrorCode.INTERNAL_ERROR, "transfer cancelled"))
             raise
+
+
+_TRANSIENT_NET_ERRNOS: frozenset[int] = frozenset(
+    code
+    for name in (
+        "ECONNRESET",
+        "ECONNREFUSED",
+        "ECONNABORTED",
+        "ETIMEDOUT",
+        "EPIPE",
+        "ENETUNREACH",
+        "EHOSTUNREACH",
+        "ENETDOWN",
+        "EHOSTDOWN",
+        "ENETRESET",
+        "ESHUTDOWN",
+    )
+    if (code := getattr(errno, name, None)) is not None
+)
 
 
 def _is_recoverable_stream_error(exc: BaseException) -> bool:
@@ -1171,11 +1488,37 @@ def _is_recoverable_stream_error(exc: BaseException) -> bool:
         ):
             return True
         if exc.code == ErrorCode.BAD_REQUEST:
+            if exc.op in ("file.put.init", "file.get.init"):
+                return False
             low = exc.msg.lower()
-            if "out-of-order" in low or "segment" in low:
+            if (
+                "out-of-order" in low
+                or "crosses segment boundary" in low
+                or "too many unverified" in low
+                or "too many pending segment" in low
+            ):
                 return True
         return False
-    return isinstance(exc, Exception)
+    if isinstance(exc, InvalidURI):
+        return False
+    if isinstance(
+        exc,
+        (
+            ConnectionError,
+            TimeoutError,
+            asyncio.TimeoutError,
+            socket.gaierror,
+            socket.herror,
+            WebSocketException,
+            ssl.SSLEOFError,
+            ssl.SSLWantReadError,
+            ssl.SSLWantWriteError,
+        ),
+    ):
+        return True
+    if isinstance(exc, OSError) and exc.errno in _TRANSIENT_NET_ERRNOS:
+        return True
+    return False
 
 
 async def _put_file_via_stream(
@@ -1198,8 +1541,10 @@ async def _put_file_via_stream(
     ensure_connected_fn: Callable[[], Awaitable[None]] | None = None,
 ) -> FileTransferResult:
     total_size, mtime_ms = await _stat_local_source(local_src)
+    req_segment_size = _validate_segment_size(segment_size, DEFAULT_STREAM_SEGMENT_SIZE)
     seekable = isinstance(local_src, (str, os.PathLike, bytes, bytearray))
     cur_resume_id = resume_id
+    negotiated_segment_size: int | None = None
     consecutive_failures = 0
     best_confirmed = 0
     last_exc: BaseException | None = None
@@ -1230,7 +1575,7 @@ async def _put_file_via_stream(
         init_req: dict[str, Any] = {
             "path": remote_path,
             "chunk_size": int(chunk_size),
-            "segment_size": int(segment_size),
+            "segment_size": int(negotiated_segment_size if negotiated_segment_size is not None else req_segment_size),
             "window": int(window),
             "overwrite": bool(overwrite),
         }
@@ -1246,18 +1591,60 @@ async def _put_file_via_stream(
         holder: dict[str, SlidingWindowSender] = {}
 
         def _attach(data: dict[str, Any]) -> None:
-            nonlocal cur_resume_id
-            sid = int(data["stream_id"])
+            nonlocal cur_resume_id, negotiated_segment_size
+            xfer_id = _validate_xfer_id(data.get("xfer_id"), "file.put.init")
+            sid = _validate_stream_id(data.get("stream_id"), mux, "file.put.init")
+            resp_chunk_size = _parse_positive_int_field(
+                data, "chunk_size", int(chunk_size), "file.put.init"
+            )
+            resp_window = _parse_positive_int_field(
+                data, "window", int(window), "file.put.init"
+            )
+            default_seg = negotiated_segment_size if negotiated_segment_size is not None else req_segment_size
+            raw_seg_size = _parse_positive_int_field(
+                data, "segment_size", default_seg, "file.put.init"
+            )
+            eff_seg_size = max(65536, raw_seg_size)
+            if negotiated_segment_size is not None and eff_seg_size != negotiated_segment_size:
+                raise OpsletError(
+                    ErrorCode.CONFLICT,
+                    f"segment_size changed during resume: expected {negotiated_segment_size}, got {eff_seg_size}",
+                    op="file.put.init",
+                )
+            start_off = _parse_non_negative_int_field(data, "offset", 0, "file.put.init")
+            if not seekable and start_off > 0:
+                raise OpsletError(
+                    ErrorCode.BAD_REQUEST,
+                    f"cannot resume non-seekable upload source at offset {start_off}",
+                    op="file.put.init",
+                )
+            if total_size is not None and start_off > total_size:
+                raise OpsletError(
+                    ErrorCode.BAD_REQUEST,
+                    f"resume offset {start_off} exceeds source size {total_size}",
+                    op="file.put.init",
+                )
+            if (
+                start_off > 0
+                and (total_size is None or start_off < total_size)
+                and start_off % eff_seg_size != 0
+            ):
+                raise OpsletError(
+                    ErrorCode.BAD_REQUEST,
+                    f"resume offset {start_off} is not aligned to segment_size {eff_seg_size}",
+                    op="file.put.init",
+                )
             rid = data.get("resume_id")
             if isinstance(rid, str) and rid:
                 cur_resume_id = rid
+            negotiated_segment_size = eff_seg_size
             sender = SlidingWindowSender(
                 stream_id=sid,
-                xfer_id=str(data["xfer_id"]),
-                chunk_size=int(data.get("chunk_size", chunk_size)),
-                window=int(data.get("window", window)),
-                segment_size=int(data.get("segment_size", segment_size)),
-                start_offset=int(data.get("offset", 0)),
+                xfer_id=xfer_id,
+                chunk_size=resp_chunk_size,
+                window=resp_window,
+                segment_size=eff_seg_size,
+                start_offset=start_off,
                 send_event=send_event_fn,
                 ack_timeout=ack_timeout,
             )
@@ -1286,15 +1673,16 @@ async def _put_file_via_stream(
                     consecutive_failures = 0
             consecutive_failures += 1
             max_fails = _STREAM_MAX_CONSECUTIVE_FAILURES if best_confirmed > 0 else 3
+            snd = holder.get("sender")
             can_retry = (
                 seekable
                 and bool(cur_resume_id)
+                and not (snd is not None and snd._non_recoverable)
                 and consecutive_failures < max_fails
                 and _is_recoverable_stream_error(exc)
                 and not (isinstance(exc, OpsletError) and exc.code == ErrorCode.CONFLICT)
             )
             if not can_retry:
-                snd = holder.get("sender")
                 if (snd is not None and not snd.remote_aborted and not snd.remote_done) or cur_resume_id:
                     await send_file_abort_fn(
                         snd.xfer_id if snd is not None else "",
@@ -1328,10 +1716,12 @@ async def _get_file_via_stream(
     send_file_abort_fn: Callable[..., Awaitable[None]],
     ensure_connected_fn: Callable[[], Awaitable[None]] | None = None,
 ) -> FileTransferResult:
+    req_segment_size = _validate_segment_size(segment_size, DEFAULT_STREAM_SEGMENT_SIZE)
     writer = AtomicFileWriter.deferred(local_dst)
     confirmed_offset = 0
     expected_size: int | None = None
     expected_mtime_ms: int | None = None
+    negotiated_segment_size: int | None = None
     consecutive_failures = 0
     last_exc: BaseException | None = None
 
@@ -1361,13 +1751,16 @@ async def _get_file_via_stream(
                 if confirmed_offset == 0:
                     expected_size = None
                     expected_mtime_ms = None
+                    negotiated_segment_size = None
                 await asyncio.to_thread(writer.truncate_and_seek, confirmed_offset)
 
             init_req: dict[str, Any] = {
                 "path": remote_path,
                 "offset": confirmed_offset,
                 "chunk_size": int(chunk_size),
-                "segment_size": int(segment_size),
+                "segment_size": int(
+                    negotiated_segment_size if negotiated_segment_size is not None else req_segment_size
+                ),
                 "window": int(window),
             }
             if confirmed_offset > 0 and expected_size is not None:
@@ -1378,26 +1771,65 @@ async def _get_file_via_stream(
             holder: dict[str, StreamFileReceiver] = {}
 
             def _attach(data: dict[str, Any]) -> None:
-                nonlocal expected_size, expected_mtime_ms
-                sid = int(data["stream_id"])
-                resp_off = int(data.get("offset", confirmed_offset))
+                nonlocal expected_size, expected_mtime_ms, negotiated_segment_size
+                xfer_id = _validate_xfer_id(data.get("xfer_id"), "file.get.init")
+                sid = _validate_stream_id(data.get("stream_id"), mux, "file.get.init")
+                resp_off = _parse_non_negative_int_field(
+                    data, "offset", confirmed_offset, "file.get.init"
+                )
                 if resp_off != confirmed_offset:
                     raise OpsletError(
                         ErrorCode.BAD_REQUEST,
                         f"unexpected resume offset: expected {confirmed_offset}, got {resp_off}",
                         op="file.get.init",
                     )
-                if data.get("size") is not None:
-                    resp_size = int(data["size"])
-                    if confirmed_offset > 0 and expected_size is not None and resp_size != expected_size:
+                default_seg = (
+                    negotiated_segment_size
+                    if negotiated_segment_size is not None
+                    else req_segment_size
+                )
+                raw_seg_size = _parse_positive_int_field(
+                    data, "segment_size", default_seg, "file.get.init"
+                )
+                eff_seg_size = max(65536, raw_seg_size)
+                if (
+                    confirmed_offset > 0
+                    and negotiated_segment_size is not None
+                    and eff_seg_size != negotiated_segment_size
+                ):
+                    raise OpsletError(
+                        ErrorCode.CONFLICT,
+                        f"segment_size changed before resume: expected {negotiated_segment_size}, got {eff_seg_size}",
+                        op="file.get.init",
+                    )
+                ack_interval = _parse_positive_int_field(
+                    data, "ack_interval", 1, "file.get.init"
+                )
+                resp_size = _parse_optional_non_negative_int_field(data, "size", "file.get.init")
+                next_expected_size = expected_size
+                if resp_size is not None:
+                    if (
+                        confirmed_offset > 0
+                        and expected_size is not None
+                        and resp_size != expected_size
+                    ):
                         raise OpsletError(
                             ErrorCode.CONFLICT,
                             "remote file size changed before resume",
                             op="file.get.init",
                         )
-                    expected_size = resp_size
-                if data.get("mtime_ms") is not None:
-                    resp_mtime = int(data["mtime_ms"])
+                    if resp_off > resp_size:
+                        raise OpsletError(
+                            ErrorCode.BAD_REQUEST,
+                            f"resume offset {resp_off} exceeds remote file size {resp_size}",
+                            op="file.get.init",
+                        )
+                    next_expected_size = resp_size
+                resp_mtime = _parse_optional_non_negative_int_field(
+                    data, "mtime_ms", "file.get.init"
+                )
+                next_expected_mtime_ms = expected_mtime_ms
+                if resp_mtime is not None:
                     if (
                         confirmed_offset > 0
                         and expected_mtime_ms is not None
@@ -1409,16 +1841,19 @@ async def _get_file_via_stream(
                             "remote file modified before resume",
                             op="file.get.init",
                         )
-                    expected_mtime_ms = resp_mtime
+                    next_expected_mtime_ms = resp_mtime
+                expected_size = next_expected_size
+                expected_mtime_ms = next_expected_mtime_ms
+                negotiated_segment_size = eff_seg_size
                 receiver = StreamFileReceiver(
                     stream_id=sid,
-                    xfer_id=str(data["xfer_id"]),
+                    xfer_id=xfer_id,
                     local_dst=writer,
                     expected_size=expected_size,
                     expected_mtime_ms=expected_mtime_ms,
                     start_offset=resp_off,
-                    segment_size=int(data.get("segment_size", segment_size)),
-                    ack_interval=int(data.get("ack_interval", 1)),
+                    segment_size=eff_seg_size,
+                    ack_interval=ack_interval,
                     send_ack=send_ack_fn,
                     send_event=send_event_fn,
                     on_progress=on_progress,
@@ -1438,9 +1873,9 @@ async def _get_file_via_stream(
                 last_exc = exc
                 if "receiver" in holder:
                     rcv = holder["receiver"]
-                    confirmed_offset = rcv.confirmed_offset
                     rcv.abort("get_file attempt failed")
                     await rcv.drain()
+                    confirmed_offset = rcv.confirmed_offset
                     if not rcv.remote_aborted and not rcv.remote_done:
                         await send_file_abort_fn(
                             rcv.xfer_id,
@@ -1452,8 +1887,11 @@ async def _get_file_via_stream(
                     consecutive_failures = 0
                 consecutive_failures += 1
                 max_fails = _STREAM_MAX_CONSECUTIVE_FAILURES if confirmed_offset > 0 else 3
+                rcv = holder.get("receiver")
                 can_retry = (
                     writer.is_seekable
+                    and not writer.is_closed
+                    and not (rcv is not None and rcv._non_recoverable)
                     and consecutive_failures < max_fails
                     and _is_recoverable_stream_error(exc)
                     and not (isinstance(exc, OpsletError) and exc.code == ErrorCode.CONFLICT)
@@ -1467,5 +1905,8 @@ async def _get_file_via_stream(
         assert last_exc is not None
         raise last_exc
     except BaseException:
-        writer.abort()
+        try:
+            await asyncio.to_thread(writer.abort)
+        except BaseException:
+            writer.abort()
         raise

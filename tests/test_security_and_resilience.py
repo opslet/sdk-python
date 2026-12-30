@@ -13,6 +13,7 @@ import json
 import logging
 import socket
 import struct
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -42,7 +43,13 @@ from opslet_sdk._task import RemoteTask
 from opslet_sdk.adapters.asgi import create_asgi_app
 from opslet_sdk.console import StagedFile
 from opslet_sdk.protocol import FLAG_EOF
-from opslet_sdk.xfer import SlidingWindowSender, StreamFileReceiver
+from opslet_sdk.xfer import (
+    AtomicFileWriter,
+    SlidingWindowSender,
+    StreamFileReceiver,
+    _get_file_via_stream,
+    _put_file_via_stream,
+)
 from opslet_sdk.sec import (
     EMPTY_SHA256_HEX,
     HttpReqContext,

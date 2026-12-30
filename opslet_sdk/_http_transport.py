@@ -625,6 +625,18 @@ class _DirectHttpTransport:
                 op="file.put",
             )
 
+        non_retryable_seg_err = False
+
+        async def _invoke_progress_non_retryable(
+            transferred: int, total: int | None
+        ) -> None:
+            nonlocal non_retryable_seg_err
+            try:
+                await _invoke_progress(on_progress, transferred, total)
+            except BaseException:
+                non_retryable_seg_err = True
+                raise
+
         async def _upload_seg_retry(
             seg_off: int,
             seg_len: int,
@@ -635,6 +647,7 @@ class _DirectHttpTransport:
             allow_forward_resync: bool,
             max_total: int | None,
         ) -> int:
+            nonlocal non_retryable_seg_err
             last_err: BaseException | None = None
             for attempt in range(3):
                 if self._http is None or self._close_gen != close_gen:
@@ -644,6 +657,7 @@ class _DirectHttpTransport:
                 if attempt > 0:
                     await asyncio.sleep(min(4.0, 0.5 * (1 << (attempt - 1))))
                 self._require_client("file.put", close_gen=close_gen)
+                non_retryable_seg_err = False
                 try:
                     sc, p, rt = await self._put_http_segment(
                         upload_id,
@@ -663,6 +677,8 @@ class _DirectHttpTransport:
                         raise OpsletError(
                             ErrorCode.INTERNAL_ERROR, "HTTP transport closed", op="file.put"
                         ) from exc
+                    if non_retryable_seg_err:
+                        raise
                     if isinstance(exc, OpsletError) and exc.code not in (
                         ErrorCode.TIMEOUT,
                         ErrorCode.CHECKSUM_MISMATCH,
@@ -764,13 +780,20 @@ class _DirectHttpTransport:
                             enc: ChaCha20Stream | None,
                             fn: Callable[[ChaCha20Stream | None], str] = _hash_range,
                         ) -> str:
-                            return await asyncio.to_thread(fn, enc)
+                            nonlocal non_retryable_seg_err
+                            try:
+                                return await asyncio.to_thread(fn, enc)
+                            except BaseException:
+                                non_retryable_seg_err = True
+                                raise
 
                         cur_start = offset
 
                         async def _file_seg_iter(
                             s_off: int = cur_start, s_len: int = seg_len
                         ) -> AsyncIterator[bytes]:
+                            nonlocal non_retryable_seg_err
+
                             def _read_at(pos: int, n: int) -> bytes:
                                 with fp_lock:
                                     fp.seek(pos)
@@ -779,9 +802,13 @@ class _DirectHttpTransport:
                             rem = s_len
                             sent_local = 0
                             while rem > 0:
-                                part = await asyncio.to_thread(
-                                    _read_at, s_off + sent_local, min(65536, rem)
-                                )
+                                try:
+                                    part = await asyncio.to_thread(
+                                        _read_at, s_off + sent_local, min(65536, rem)
+                                    )
+                                except BaseException:
+                                    non_retryable_seg_err = True
+                                    raise
                                 if not part:
                                     raise OpsletError(
                                         ErrorCode.CONFLICT,
@@ -790,8 +817,8 @@ class _DirectHttpTransport:
                                     )
                                 rem -= len(part)
                                 sent_local += len(part)
-                                await _invoke_progress(
-                                    on_progress, s_off + sent_local, expected_size
+                                await _invoke_progress_non_retryable(
+                                    s_off + sent_local, expected_size
                                 )
                                 yield part
 
@@ -855,8 +882,8 @@ class _DirectHttpTransport:
                     ) -> AsyncIterator[bytes]:
                         for p in range(0, len(buf), 65536):
                             piece = buf[p : p + 65536]
-                            await _invoke_progress(
-                                on_progress, s_off + p + len(piece), expected_size
+                            await _invoke_progress_non_retryable(
+                                s_off + p + len(piece), expected_size
                             )
                             yield piece
 
@@ -897,7 +924,9 @@ class _DirectHttpTransport:
                     ) -> AsyncIterator[bytes]:
                         for p in range(0, len(data), 65536):
                             piece = data[p : p + 65536]
-                            await _invoke_progress(on_progress, s_off + p + len(piece), total_size)
+                            await _invoke_progress_non_retryable(
+                                s_off + p + len(piece), total_size
+                            )
                             yield piece
 
                     offset = await _upload_seg_retry(
@@ -983,6 +1012,7 @@ class _DirectHttpTransport:
         expected_total: int | None = None,
         expected_mtime_ms: int | None = None,
         close_gen: int | None = None,
+        non_retryable_flag: list[bool] | None = None,
     ) -> tuple[int, int, int | None, int | None]:
         expected_status = 206 if range_header is not None else 200
         eff_close_gen = self._close_gen if close_gen is None else close_gen
@@ -995,6 +1025,7 @@ class _DirectHttpTransport:
             if range_header is not None:
                 req_headers["Range"] = range_header
             retry_skew = False
+            local_or_callback_err = False
             try:
                 async with client.stream(
                     "GET", url, headers=req_headers, timeout=eff_timeout
@@ -1196,18 +1227,34 @@ class _DirectHttpTransport:
                                         if dec_stream is not None
                                         else chunk
                                     )
-                                    await asyncio.to_thread(writer.write, out_chunk)
+                                    try:
+                                        await asyncio.to_thread(writer.write, out_chunk)
+                                    except BaseException:
+                                        local_or_callback_err = True
+                                        if non_retryable_flag is not None:
+                                            non_retryable_flag[0] = True
+                                        raise
                                     received += len(chunk)
-                                    await _invoke_progress(
-                                        on_progress,
-                                        progress_base + received,
-                                        progress_total if progress_total is not None else total_size,
-                                    )
+                                    try:
+                                        await _invoke_progress(
+                                            on_progress,
+                                            progress_base + received,
+                                            progress_total if progress_total is not None else total_size,
+                                        )
+                                    except BaseException:
+                                        local_or_callback_err = True
+                                        if non_retryable_flag is not None:
+                                            non_retryable_flag[0] = True
+                                        raise
                         except httpx.TimeoutException as exc:
+                            if local_or_callback_err:
+                                raise
                             raise OpsletError(
                                 ErrorCode.TIMEOUT, "GET /v1/file timed out", op="file.get"
                             ) from exc
                         except httpx.RemoteProtocolError as exc:
+                            if local_or_callback_err:
+                                raise
                             if self._http is not client or client.is_closed:
                                 raise OpsletError(
                                     ErrorCode.INTERNAL_ERROR, "HTTP transport closed", op="file.get"
@@ -1246,10 +1293,14 @@ class _DirectHttpTransport:
                                 )
                         return resp.status_code, received, total_size, file_mtime_ms
             except httpx.TimeoutException as exc:
+                if local_or_callback_err:
+                    raise
                 raise OpsletError(
                     ErrorCode.TIMEOUT, "GET /v1/file timed out", op="file.get"
                 ) from exc
             except (RuntimeError, httpx.HTTPError) as exc:
+                if local_or_callback_err:
+                    raise
                 if self._http is not client or client.is_closed:
                     raise OpsletError(
                         ErrorCode.INTERNAL_ERROR, "HTTP transport closed", op="file.get"
@@ -1319,6 +1370,7 @@ class _DirectHttpTransport:
                             await asyncio.to_thread(writer.truncate_and_seek, offset)
                     else:
                         self._require_client("file.get", close_gen=close_gen)
+                    non_retryable_get = [False]
                     try:
                         _, got_len, got_total, got_mtime = await self._fetch_http_get_once(
                             url,
@@ -1333,6 +1385,7 @@ class _DirectHttpTransport:
                             expected_total=total_file_size,
                             expected_mtime_ms=expected_mtime_ms,
                             close_gen=close_gen,
+                            non_retryable_flag=non_retryable_get,
                         )
                         break
                     except (OpsletError, httpx.HTTPError) as exc:
@@ -1342,13 +1395,18 @@ class _DirectHttpTransport:
                             raise OpsletError(
                                 ErrorCode.INTERNAL_ERROR, "HTTP transport closed", op="file.get"
                             ) from exc
-                        if attempt + 1 >= max_attempts or (
-                            isinstance(exc, OpsletError)
-                            and exc.code
-                            not in (
-                                ErrorCode.TIMEOUT,
-                                ErrorCode.CHECKSUM_MISMATCH,
-                                ErrorCode.INTERNAL_ERROR,
+                        if (
+                            non_retryable_get[0]
+                            or writer.is_closed
+                            or attempt + 1 >= max_attempts
+                            or (
+                                isinstance(exc, OpsletError)
+                                and exc.code
+                                not in (
+                                    ErrorCode.TIMEOUT,
+                                    ErrorCode.CHECKSUM_MISMATCH,
+                                    ErrorCode.INTERNAL_ERROR,
+                                )
                             )
                         ):
                             raise
