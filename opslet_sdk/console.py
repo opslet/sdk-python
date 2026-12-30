@@ -1692,33 +1692,53 @@ class ConsoleHub:
         if not s.online:
             raise OpsletError(ErrorCode.NOT_FOUND, f"node offline: {s.node_id}", op=op)
         env = Envelope.req(op, data, msg_id=new_msg_id("hub"))
+        eff_timeout = self.rpc_timeout if timeout is None else timeout
+        is_http = s.transport_type == "http"
+        send_ctrl: Callable[[str], Awaitable[None]] | None = None
+        wire: str | None = None
+        if not is_http:
+            send_ctrl = s.send_ctrl_fn
+            if send_ctrl is None:
+                raise OpsletError(
+                    ErrorCode.INTERNAL_ERROR,
+                    f"node transport not ready: {s.node_id}",
+                    op=op,
+                )
+            wire = env.to_json()
+        if not (eff_timeout > 0):
+            raise OpsletError(ErrorCode.TIMEOUT, f"RPC '{op}' timed out", op=op)
         loop = asyncio.get_running_loop()
+        deadline = loop.time() + eff_timeout
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         fut.add_done_callback(_consume_future_exc)
         s.pending_rpcs[env.id] = _PendingRpc(fut, on_reply)
-        eff_timeout = self.rpc_timeout if timeout is None else timeout
         try:
-            if s.transport_type == "http":
+            if is_http:
                 s.enqueue_http_msg(env.to_dict())
             else:
-                if s.send_ctrl_fn is None:
-                    raise OpsletError(
-                        ErrorCode.INTERNAL_ERROR,
-                        f"node transport not ready: {s.node_id}",
-                        op=op,
-                    )
-                await s.send_ctrl_fn(env.to_json())
-            return await asyncio.wait_for(fut, timeout=eff_timeout)
-        except asyncio.TimeoutError as exc:
-            s.pending_rpcs.pop(env.id, None)
-            if s.transport_type == "http":
+                assert send_ctrl is not None and wire is not None
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                await asyncio.wait_for(send_ctrl(wire), timeout=remaining)
+            if fut.done():
+                return fut.result()
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            return await asyncio.wait_for(fut, timeout=remaining)
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            if is_http:
                 s.remove_http_msg(env.id)
+            if fut.done() and not fut.cancelled():
+                return fut.result()
             raise OpsletError(ErrorCode.TIMEOUT, f"RPC '{op}' timed out", op=op) from exc
         except BaseException:
-            s.pending_rpcs.pop(env.id, None)
-            if s.transport_type == "http":
+            if is_http:
                 s.remove_http_msg(env.id)
             raise
+        finally:
+            s.pending_rpcs.pop(env.id, None)
 
     async def _handle_envelope(self, s: _NodeSession, env: Envelope) -> None:
         await s.mux.handle_envelope(env)

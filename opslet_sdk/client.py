@@ -544,17 +544,26 @@ class DirectClient:
         await self.connect()
         eff_timeout = self.timeout if timeout is None else timeout
         env = Envelope.req(op, data or {}, msg_id=new_msg_id("py"))
+        wire = env.to_json()
+        if not (eff_timeout > 0):
+            raise OpsletError(ErrorCode.TIMEOUT, f"RPC '{op}' timed out", op=op)
 
         if self._active_transport == "http":
-            resp = await self._http_transport.signed_request(
-                "POST",
-                "/v1/rpc",
-                "",
-                env.to_json().encode("utf-8"),
-                content_type="application/json",
-                timeout=eff_timeout,
-                op=op,
-            )
+            try:
+                resp = await asyncio.wait_for(
+                    self._http_transport.signed_request(
+                        "POST",
+                        "/v1/rpc",
+                        "",
+                        wire.encode("utf-8"),
+                        content_type="application/json",
+                        timeout=eff_timeout,
+                        op=op,
+                    ),
+                    timeout=eff_timeout,
+                )
+            except (asyncio.TimeoutError, TimeoutError) as exc:
+                raise OpsletError(ErrorCode.TIMEOUT, f"RPC '{op}' timed out", op=op) from exc
             try:
                 resp_env = Envelope.from_json(resp.text)
             except ProtocolError:
@@ -572,18 +581,27 @@ class DirectClient:
             return out
 
         loop = asyncio.get_running_loop()
+        deadline = loop.time() + eff_timeout
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         fut.add_done_callback(_consume_future_exc)
         self._pending_rpcs[env.id] = _PendingRpc(fut, on_reply)
         try:
-            await self._ws_send_text(env.to_json())
-            return await asyncio.wait_for(fut, timeout=eff_timeout)
-        except asyncio.TimeoutError as exc:
-            self._pending_rpcs.pop(env.id, None)
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            await asyncio.wait_for(self._ws_send_text(wire), timeout=remaining)
+            if fut.done():
+                return fut.result()
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            return await asyncio.wait_for(fut, timeout=remaining)
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            if fut.done() and not fut.cancelled():
+                return fut.result()
             raise OpsletError(ErrorCode.TIMEOUT, f"RPC '{op}' timed out", op=op) from exc
-        except BaseException:
+        finally:
             self._pending_rpcs.pop(env.id, None)
-            raise
 
     async def info(self) -> dict[str, Any]:
         return await self.rpc("sys.info", {})
