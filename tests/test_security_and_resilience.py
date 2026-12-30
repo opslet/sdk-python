@@ -6,11 +6,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import io
 import json
 import logging
 import socket
+import struct
+import time
 from pathlib import Path
 from typing import Any
 
@@ -42,12 +45,16 @@ from opslet_sdk.protocol import FLAG_EOF
 from opslet_sdk.xfer import SlidingWindowSender, StreamFileReceiver
 from opslet_sdk.sec import (
     EMPTY_SHA256_HEX,
+    HttpReqContext,
+    HttpVerifyStatus,
     RecType,
+    SEC_OVERHEAD,
+    SEC_VER_ALG,
     SecSession,
     build_http_req_headers,
     build_http_resp_headers,
-    HttpReqContext,
     sha256_hex,
+    verify_http_req,
     wall_ms,
 )
 
@@ -7038,3 +7045,17 @@ async def test_asgi_error_code_mapping_raw_path_routing_absolute_form_and_root_p
             hub.handle_http_frames = orig_frames  # type: ignore[method-assign]
     finally:
         await hub.close()
+
+
+def test_direct_client_validates_transport_argument() -> None:
+    for bad in ("https", "websocket", "", None, 123, ["ws"]):
+        with pytest.raises(OpsletError) as ei:
+            DirectClient("http://127.0.0.1:1", TOKEN, transport=bad)  # type: ignore[arg-type]
+        assert ei.value.code == ErrorCode.BAD_REQUEST
+        assert ei.value.op == "client.init"
+
+    default_client = DirectClient("http://127.0.0.1:1", TOKEN)
+    assert default_client.requested_transport == "auto"
+    for good in ("auto", "http", "ws"):
+        c = DirectClient("http://127.0.0.1:1", TOKEN, transport=good)
+        assert c.requested_transport == good

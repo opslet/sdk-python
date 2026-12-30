@@ -136,6 +136,12 @@ class DirectClient:
     ) -> None:
         if not token:
             raise OpsletError(ErrorCode.BAD_REQUEST, "authentication token is required")
+        if not isinstance(transport, str) or transport not in ("auto", "http", "ws"):
+            raise OpsletError(
+                ErrorCode.BAD_REQUEST,
+                f"invalid transport: {transport!r} (expected 'auto', 'http', or 'ws')",
+                op="client.init",
+            )
         if not isinstance(encrypt, bool):
             raise OpsletError(ErrorCode.BAD_REQUEST, "encrypt must be a boolean")
         if encrypt:
@@ -208,39 +214,52 @@ class DirectClient:
 
     async def _ws_handshake(self, ws: Any) -> SecSession:
         sec = SecSession(is_agent=False, encrypt=self._encrypt)
-        init_pkt = sec.build_init(self._token, "ws-dir:c2a", "")
-        await ws.send(init_pkt)
-        hs_timeout = min(self.timeout, HANDSHAKE_TIMEOUT_MS / 1000.0)
         try:
-            resp_msg = await asyncio.wait_for(ws.recv(), timeout=hs_timeout)
-        except asyncio.TimeoutError as exc:
-            raise OpsletError(ErrorCode.UNAUTHORIZED, "websocket auth handshake timeout") from exc
-        except Exception as exc:
-            code = getattr(exc, "code", None)
-            if code is None:
-                rcvd = getattr(exc, "rcvd", None)
-                code = getattr(rcvd, "code", None)
-            if code == 4401:
+            init_pkt = sec.build_init(self._token, "ws-dir:c2a", "")
+            hs_timeout = min(self.timeout, HANDSHAKE_TIMEOUT_MS / 1000.0)
+            if not (hs_timeout > 0):
+                raise OpsletError(ErrorCode.TIMEOUT, "websocket auth handshake timeout")
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + hs_timeout
+            try:
+                await asyncio.wait_for(ws.send(init_pkt), timeout=hs_timeout)
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                resp_msg = await asyncio.wait_for(ws.recv(), timeout=remaining)
+            except (asyncio.TimeoutError, TimeoutError) as exc:
+                raise OpsletError(ErrorCode.TIMEOUT, "websocket auth handshake timeout") from exc
+            except Exception as exc:
+                if hasattr(exc, "rcvd"):
+                    code = getattr(exc.rcvd, "code", None)
+                else:
+                    code = getattr(exc, "code", None)
+                if code == 4401:
+                    raise OpsletError(
+                        ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)"
+                    ) from exc
+                raise OpsletError(
+                    ErrorCode.INTERNAL_ERROR, f"websocket handshake failed: {exc}"
+                ) from exc
+            if not isinstance(resp_msg, (bytes, bytearray)):
+                raise OpsletError(
+                    ErrorCode.UNAUTHORIZED, "WS handshake rejected non-binary frame"
+                )
+            resp_bytes = bytes(resp_msg)
+            if (
+                len(resp_bytes) >= SEC_OVERHEAD
+                and resp_bytes[:2] == SEC_MAGIC
+                and resp_bytes[2] != sec.expected_ver_alg
+            ):
+                raise OpsletError(ErrorCode.UNAUTHORIZED, "encryption mode mismatch")
+            if not sec.handle_resp(self._token, "ws-dir:a2c", "ws-dir", resp_bytes):
                 raise OpsletError(
                     ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)"
-                ) from exc
-            raise OpsletError(ErrorCode.UNAUTHORIZED, f"websocket auth failed: {exc}") from exc
-        if not isinstance(resp_msg, (bytes, bytearray)):
-            raise OpsletError(
-                ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)"
-            )
-        resp_bytes = bytes(resp_msg)
-        if (
-            len(resp_bytes) >= SEC_OVERHEAD
-            and resp_bytes[:2] == SEC_MAGIC
-            and resp_bytes[2] != sec.expected_ver_alg
-        ):
-            raise OpsletError(ErrorCode.UNAUTHORIZED, "encryption mode mismatch")
-        if not sec.handle_resp(self._token, "ws-dir:a2c", "ws-dir", resp_bytes):
-            raise OpsletError(
-                ErrorCode.UNAUTHORIZED, "unauthorized (check token and encrypt mode)"
-            )
-        return sec
+                )
+            return sec
+        except BaseException:
+            sec.reset()
+            raise
 
     async def connect(self, *, force_ws: bool = False) -> None:
         if self._active_transport is not None and (
@@ -272,17 +291,10 @@ class DirectClient:
                         ),
                     )
                     if self._connect_gen != gen:
-                        try:
-                            await ws.close()
-                        except Exception:
-                            pass
                         raise OpsletError(ErrorCode.INTERNAL_ERROR, "client closed")
                     ws_sec = await self._ws_handshake(ws)
                     if self._connect_gen != gen:
-                        try:
-                            await ws.close()
-                        except Exception:
-                            pass
+                        ws_sec.reset()
                         raise OpsletError(ErrorCode.INTERNAL_ERROR, "client closed")
                     self._ws = ws
                     self._ws_sec = ws_sec
@@ -291,10 +303,26 @@ class DirectClient:
                     return
                 except BaseException as exc:
                     if ws is not None and self._ws is not ws:
+                        abort_transport = False
                         try:
-                            await ws.close()
+                            await asyncio.wait_for(ws.close(), timeout=0.2)
+                        except Exception:
+                            abort_transport = True
                         except BaseException:
-                            pass
+                            abort_transport = True
+                            raise
+                        finally:
+                            if abort_transport:
+                                transport = getattr(ws, "transport", None)
+                                if transport is not None:
+                                    abort_fn = getattr(transport, "abort", None) or getattr(
+                                        transport, "close", None
+                                    )
+                                    if callable(abort_fn):
+                                        try:
+                                            abort_fn()
+                                        except Exception:
+                                            pass
                     if not isinstance(exc, Exception):
                         raise
                     if isinstance(exc, OpsletError) and (
@@ -336,7 +364,7 @@ class DirectClient:
                 await ws.close()
             except Exception:
                 pass
-        if reader is not None:
+        if reader is not None and reader is not asyncio.current_task():
             reader.cancel()
             try:
                 await reader
@@ -451,6 +479,8 @@ class DirectClient:
         close_code: int | None = None
         try:
             async for message in ws:
+                if self._ws is not ws:
+                    break
                 if not isinstance(message, (bytes, bytearray)):
                     reason = "unexpected text frame on authenticated websocket"
                     close_code = 4401
@@ -490,8 +520,12 @@ class DirectClient:
                         _logger.debug("ignored non-UTF8 WS control payload")
                         continue
                     await self._handle_ws_text(text)
+                    if self._ws is not ws:
+                        break
                 elif rec_type == RecType.DATA_FRAME:
                     await self._handle_ws_binary(payload)
+                    if self._ws is not ws:
+                        break
         except asyncio.CancelledError:
             raise
         except Exception as exc:
