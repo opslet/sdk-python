@@ -58,7 +58,24 @@ EncryptProvider = Callable[[str], bool | Awaitable[bool]]
 NodeEventCallback = Callable[["NodeHandle"], Any]
 
 _MAX_PENDING_HTTP_MSGS = 256
+MAX_METADATA_KEYS = 64
 _logger = logging.getLogger("opslet_sdk.console")
+
+
+def _merge_metadata(
+    target: dict[str, Any],
+    source: dict[str, Any],
+    canonical_node_id: str,
+) -> None:
+    target["node_id"] = canonical_node_id
+    for key, val in source.items():
+        if key == "node_id":
+            continue
+        if key in target:
+            target[key] = val
+        elif len(target) < MAX_METADATA_KEYS:
+            target[key] = val
+    target["node_id"] = canonical_node_id
 
 
 @dataclass(slots=True)
@@ -81,6 +98,7 @@ class StagedFile:
     remote_aborted: bool = False
     active_downloads: int = 0
     _cleanup_pending: bool = False
+    activity_interval_sec: float = 0.0
 
     def check_source_fresh(self) -> tuple[bool, int]:
         if self.file_path is None or self.temp_file_owned:
@@ -168,6 +186,7 @@ class _NodeSession:
         self.send_frame_fn: Callable[[Frame], Awaitable[None]] | None = None
         self.ws_session_token: object | None = None
         self.ws_auth_node_id: str | None = None
+        self.close_ws_fn: Callable[[], Any] | None = None
 
         # Pending RPCs & active stream consumers
         self.staged_by_xfer: dict[str, StagedFile] = {}
@@ -552,8 +571,39 @@ class NodeHandle:
 
             def _attach(data: dict[str, Any]) -> None:
                 nonlocal resp_resume_id
-                xfer_id = str(data["xfer_id"])
-                sid = int(data["stream_id"])
+                raw_xfer_id = data.get("xfer_id")
+                if not isinstance(raw_xfer_id, str) or not raw_xfer_id or "/" in raw_xfer_id:
+                    raise OpsletError(
+                        ErrorCode.BAD_REQUEST,
+                        "invalid xfer_id in file.put.init reply",
+                        op="file.put.init",
+                    )
+                raw_sid = data.get("stream_id")
+                if (
+                    isinstance(raw_sid, bool)
+                    or not isinstance(raw_sid, int)
+                    or raw_sid <= 0
+                    or raw_sid > 0xFFFFFFFF
+                ):
+                    raise OpsletError(
+                        ErrorCode.BAD_REQUEST,
+                        "invalid stream_id in file.put.init reply",
+                        op="file.put.init",
+                    )
+                if raw_xfer_id in s.staged_by_xfer:
+                    raise OpsletError(
+                        ErrorCode.CONFLICT,
+                        f"duplicate staged xfer_id: {raw_xfer_id}",
+                        op="file.put.init",
+                    )
+                if raw_sid in s.staged_by_stream or s.mux.has_stream_consumer(raw_sid):
+                    raise OpsletError(
+                        ErrorCode.CONFLICT,
+                        f"duplicate stream_id: {raw_sid}",
+                        op="file.put.init",
+                    )
+                xfer_id = raw_xfer_id
+                sid = raw_sid
                 rid = data.get("resume_id")
                 if isinstance(rid, str) and rid:
                     resp_resume_id = rid
@@ -569,6 +619,7 @@ class NodeHandle:
                     on_progress=on_progress,
                     activity_event=activity_ev,
                     done_future=done_fut,
+                    activity_interval_sec=min(1.0, idle_sec / 4.0),
                 )
                 s.staged_by_xfer[xfer_id] = staged
                 s.staged_by_stream[sid] = staged
@@ -581,17 +632,19 @@ class NodeHandle:
             while not done_fut.done():
                 activity_ev.clear()
                 act_task = asyncio.create_task(activity_ev.wait())
-                done, _ = await asyncio.wait(
-                    {done_fut, act_task},
-                    timeout=idle_sec,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if not act_task.done():
-                    act_task.cancel()
-                    try:
-                        await act_task
-                    except asyncio.CancelledError:
-                        pass
+                try:
+                    done, _ = await asyncio.wait(
+                        {done_fut, act_task},
+                        timeout=idle_sec,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    if not act_task.done():
+                        act_task.cancel()
+                        try:
+                            await act_task
+                        except asyncio.CancelledError:
+                            pass
                 if not done and not done_fut.done():
                     raise OpsletError(ErrorCode.TIMEOUT, "reverse HTTP put_file idle timeout")
             done_data = await done_fut
@@ -700,7 +753,14 @@ class NodeHandle:
         timeout: float | None = None,
         timeout_ms: int | None = None,
         on_progress: ProgressCallback | None = None,
+        byte_range: str | tuple[int | None, int | None] | None = None,
     ) -> FileTransferResult:
+        if byte_range is not None:
+            raise OpsletError(
+                ErrorCode.NOT_SUPPORTED,
+                "byte range download is not supported on reverse console transport",
+                op="file.get",
+            )
         s = self._session
         eff_chunk_size = _normalize_chunk_size(chunk_size)
         is_stream = s.transport_type != "http"
@@ -792,7 +852,10 @@ class ConsoleHub:
         self._node_waiters: list[tuple[str | None, asyncio.Future[NodeHandle]]] = []
         self._online_callbacks: list[NodeEventCallback] = []
         self._offline_callbacks: list[NodeEventCallback] = []
+        self._callback_tasks: set[asyncio.Task[None]] = set()
+        self._close_ws_tasks: set[asyncio.Task[None]] = set()
         self._http_reaper_task: asyncio.Task[None] | None = None
+        self._closed: bool = False
 
     def __repr__(self) -> str:
         return (
@@ -862,24 +925,80 @@ class ConsoleHub:
             raise OpsletError(ErrorCode.NOT_FOUND, f"node not connected: {node_id}")
         return NodeHandle(self, s)
 
+    def _invoke_close_ws(
+        self, close_fn: Callable[[], Any] | None, reason: str = ""
+    ) -> None:
+        if close_fn is None:
+            return
+        try:
+            res = close_fn()
+        except Exception as exc:
+            _logger.warning("close_ws callback failed (%s): %s", reason, exc)
+            return
+        if inspect.isawaitable(res):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError as exc:
+                if inspect.iscoroutine(res):
+                    res.close()
+                _logger.warning("close_ws callback failed (%s): %s", reason, exc)
+                return
+
+            async def _run_close() -> None:
+                try:
+                    await res
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    _logger.warning("close_ws callback failed (%s): %s", reason, exc)
+
+            task = loop.create_task(_run_close())
+            self._close_ws_tasks.add(task)
+            task.add_done_callback(self._on_close_ws_task_done)
+
+    def _on_close_ws_task_done(self, task: asyncio.Task[None]) -> None:
+        self._close_ws_tasks.discard(task)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                _logger.warning("close_ws callback task failed: %s", exc)
+
+    def _is_active_ws_token(
+        self, session: _NodeSession, token: object | None = None
+    ) -> bool:
+        if self._closed:
+            return False
+        if session.transport_type != "ws" or session.ws_session_token is None:
+            return False
+        if self._sessions.get(session.node_id) is not session:
+            return False
+        if token is not None and session.ws_session_token is not token:
+            return False
+        return True
+
     async def remove_node(self, node_id: str) -> bool:
         s = self._sessions.pop(node_id, None)
         if s is None:
             return False
         was_notified = s.online_notified
+        old_close_ws = s.close_ws_fn
         s.online = False
         s.online_notified = False
         s.send_ctrl_fn = None
         s.send_frame_fn = None
         s.ws_session_token = None
+        s.close_ws_fn = None
         s.cancel_poll_waiter()
         s.fail_active("node removed from console hub")
-        if was_notified:
-            await self._notify_offline(s)
+        self._invoke_close_ws(old_close_ws, "node removed from console hub")
+        if was_notified and not self._closed:
+            self._notify_offline(s)
         return True
 
     def _ensure_http_reaper(self) -> None:
-        if self.http_offline_timeout_ms <= 0 and self.offline_session_ttl_ms <= 0:
+        if self._closed or (
+            self.http_offline_timeout_ms <= 0 and self.offline_session_ttl_ms <= 0
+        ):
             return
         if self._http_reaper_task is not None and not self._http_reaper_task.done():
             return
@@ -912,6 +1031,8 @@ class ConsoleHub:
             return
 
     async def check_http_timeouts(self) -> list[str]:
+        if self._closed:
+            return []
         now = now_ms()
         self.prune_offline_sessions(now)
         if self.http_offline_timeout_ms <= 0:
@@ -935,12 +1056,14 @@ class ConsoleHub:
             s.fail_active("reverse HTTP node heartbeat timeout")
             offline_ids.append(s.node_id)
             if was_notified:
-                await self._notify_offline(s)
+                self._notify_offline(s)
         return offline_ids
 
     async def wait_for_node(
         self, node_id: str | None = None, *, timeout: float = 10.0
     ) -> NodeHandle:
+        if self._closed:
+            raise OpsletError(ErrorCode.INTERNAL_ERROR, "console hub closed")
         if node_id is not None:
             s = self._sessions.get(node_id)
             if s is not None and s.online:
@@ -975,9 +1098,9 @@ class ConsoleHub:
             res = self._secret_provider(node_id)
             if inspect.isawaitable(res):
                 res = await res
-            if res is None or res == "":
+            if not isinstance(res, str) or not res:
                 return None
-            return str(res)
+            return res
         if self._token:
             return self._token
         return None
@@ -1002,6 +1125,8 @@ class ConsoleHub:
     def _get_or_create_session(
         self, node_id: str, transport_type: TransportType
     ) -> tuple[_NodeSession, bool]:
+        if self._closed:
+            raise OpsletError(ErrorCode.INTERNAL_ERROR, "console hub closed")
         self.prune_offline_sessions()
         s = self._sessions.get(node_id)
         created = False
@@ -1028,18 +1153,74 @@ class ConsoleHub:
         else:
             prev_transport = s.transport_type
             was_offline = not s.online
+            old_close_ws: Callable[[], Any] | None = None
             if prev_transport != transport_type:
+                old_close_ws = s.close_ws_fn
                 s.ws_session_token = None
+                s.close_ws_fn = None
                 s.send_ctrl_fn = None
                 s.send_frame_fn = None
                 s.cancel_poll_waiter()
                 s.fail_active(f"agent switched transport to {transport_type}")
             s.transport_type = transport_type
             s.touch()
+            self._invoke_close_ws(
+                old_close_ws, f"agent switched transport to {transport_type}"
+            )
             created = was_offline
         return s, created
 
-    async def _notify_online(self, s: _NodeSession) -> None:
+    def _on_callback_task_done(self, task: asyncio.Task[None]) -> None:
+        self._callback_tasks.discard(task)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                _logger.warning("node event callback task failed: %s", exc)
+
+    async def _run_event_callback(
+        self, event_name: str, node_id: str, awaitable: Awaitable[Any]
+    ) -> None:
+        try:
+            await awaitable
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _logger.warning("%s callback failed for %s: %s", event_name, node_id, exc)
+
+    def _dispatch_callbacks(
+        self,
+        event_name: str,
+        callbacks: list[NodeEventCallback],
+        node_id: str,
+        handle: NodeHandle,
+    ) -> None:
+        if self._closed:
+            return
+        for cb in list(callbacks):
+            if self._closed:
+                break
+            try:
+                res = cb(handle)
+            except Exception as exc:
+                _logger.warning("%s callback failed for %s: %s", event_name, node_id, exc)
+                continue
+            if inspect.isawaitable(res):
+                if self._closed:
+                    if inspect.iscoroutine(res):
+                        res.close()
+                    break
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError as exc:
+                    if inspect.iscoroutine(res):
+                        res.close()
+                    _logger.warning("%s callback failed for %s: %s", event_name, node_id, exc)
+                    continue
+                task = loop.create_task(self._run_event_callback(event_name, node_id, res))
+                self._callback_tasks.add(task)
+                task.add_done_callback(self._on_callback_task_done)
+
+    def _notify_online(self, s: _NodeSession) -> None:
         handle = NodeHandle(self, s)
         remaining: list[tuple[str | None, asyncio.Future[NodeHandle]]] = []
         for wanted_id, fut in self._node_waiters:
@@ -1049,23 +1230,11 @@ class ConsoleHub:
                 remaining.append((wanted_id, fut))
         self._node_waiters = remaining
 
-        for cb in list(self._online_callbacks):
-            try:
-                res = cb(handle)
-                if inspect.isawaitable(res):
-                    await res
-            except Exception as exc:
-                _logger.warning("on_node_online callback failed for %s: %s", s.node_id, exc)
+        self._dispatch_callbacks("on_node_online", self._online_callbacks, s.node_id, handle)
 
-    async def _notify_offline(self, s: _NodeSession) -> None:
+    def _notify_offline(self, s: _NodeSession) -> None:
         handle = NodeHandle(self, s)
-        for cb in list(self._offline_callbacks):
-            try:
-                res = cb(handle)
-                if inspect.isawaitable(res):
-                    await res
-            except Exception as exc:
-                _logger.warning("on_node_offline callback failed for %s: %s", s.node_id, exc)
+        self._dispatch_callbacks("on_node_offline", self._offline_callbacks, s.node_id, handle)
 
     # ------------------------------------------------------------------
     # Reverse HTTP handlers (called by ASGI adapter)
@@ -1079,11 +1248,8 @@ class ConsoleHub:
         disconnect_event: asyncio.Event | None = None,
     ) -> dict[str, Any]:
         node_meta = payload.get("node")
-        body_node_id = (
-            str(node_meta["node_id"]).strip()
-            if isinstance(node_meta, dict) and node_meta.get("node_id")
-            else ""
-        )
+        raw_node_id = node_meta.get("node_id") if isinstance(node_meta, dict) else None
+        body_node_id = raw_node_id.strip() if isinstance(raw_node_id, str) else ""
         if node_id and body_node_id and body_node_id != node_id:
             raise OpsletError(ErrorCode.FORBIDDEN, "node_id mismatch", op="agent.poll")
         if not node_id and body_node_id:
@@ -1093,7 +1259,7 @@ class ConsoleHub:
 
         s, _became_online = self._get_or_create_session(node_id, "http")
         if isinstance(node_meta, dict):
-            s.metadata.update(node_meta)
+            _merge_metadata(s.metadata, node_meta, s.node_id)
         s.active_tasks = _safe_int(payload.get("active_tasks"), 0)
         s.active_xfers = _safe_int(payload.get("active_xfers"), 0)
         s.touch()
@@ -1106,7 +1272,7 @@ class ConsoleHub:
 
         if not s.online_notified:
             s.online_notified = True
-            await self._notify_online(s)
+            self._notify_online(s)
 
         if (
             my_seq != s.poll_seq
@@ -1183,7 +1349,7 @@ class ConsoleHub:
 
         s, should_notify = self._touch_http_activity(node_id)
         if should_notify:
-            await self._notify_online(s)
+            self._notify_online(s)
 
         for env in envs:
             await self._handle_envelope(s, env)
@@ -1202,7 +1368,7 @@ class ConsoleHub:
 
         s, should_notify = self._touch_http_activity(node_id)
         if should_notify:
-            await self._notify_online(s)
+            self._notify_online(s)
 
         for frame in frames:
             await self._dispatch_frame(s, frame)
@@ -1254,42 +1420,74 @@ class ConsoleHub:
         *,
         auth_node_id: str | None = None,
         defer_online_notify: bool = False,
+        close_ws: Callable[[], Any] | None = None,
     ) -> tuple[_NodeSession, object]:
+        if self._closed:
+            raise OpsletError(ErrorCode.INTERNAL_ERROR, "console hub closed")
         token = object()
 
         async def _send_frame(frame: Frame) -> None:
             await send_binary(frame.encode())
 
         existing = self._sessions.get(node_id)
+        old_close_ws = existing.close_ws_fn if existing is not None else None
         if existing is not None and (
             existing.ws_session_token is not None or existing.online
         ):
+            existing.ws_session_token = None
+            existing.close_ws_fn = None
+            existing.send_ctrl_fn = None
+            existing.send_frame_fn = None
             existing.cancel_poll_waiter()
             existing.fail_active("websocket agent reconnected")
+        elif existing is not None:
+            existing.close_ws_fn = None
 
         s, _became_online = self._get_or_create_session(node_id, "ws")
         s.ws_session_token = token
         s.ws_auth_node_id = auth_node_id or None
         s.send_ctrl_fn = send_text
         s.send_frame_fn = _send_frame
+        s.close_ws_fn = close_ws
         s.touch()
-        if not defer_online_notify and node_id and not s.online_notified:
+        self._invoke_close_ws(old_close_ws, "websocket agent reconnected")
+        if (
+            not defer_online_notify
+            and node_id
+            and not s.online_notified
+            and self._is_active_ws_token(s, token)
+        ):
             s.online_notified = True
-            await self._notify_online(s)
+            self._notify_online(s)
         return s, token
 
-    async def ensure_ws_online_notified(self, session: _NodeSession) -> None:
+    async def ensure_ws_online_notified(
+        self, session: _NodeSession, token: object | None = None
+    ) -> bool:
+        if not self._is_active_ws_token(session, token):
+            return False
         if session.online and session.node_id and not session.online_notified:
             session.online_notified = True
-            await self._notify_online(session)
+            self._notify_online(session)
+        return True
 
-    async def handle_ws_text(self, session: _NodeSession, text: str) -> None:
+    async def handle_ws_text(
+        self, session: _NodeSession, text: str, token: object | None = None
+    ) -> bool:
+        if not self._is_active_ws_token(session, token):
+            return False
         session.touch()
         env = Envelope.from_json(text)
         if env.type == "event" and env.op == "sys.hello":
             data = env.data or {}
-            real_id = str(data.get("node_id") or session.node_id).strip()
+            raw_node_id = data.get("node_id")
+            real_id = (
+                raw_node_id.strip()
+                if isinstance(raw_node_id, str) and raw_node_id.strip()
+                else session.node_id
+            )
             prev_to_notify_offline: _NodeSession | None = None
+            prev_close_ws: Callable[[], Any] | None = None
             if real_id and real_id != session.node_id:
                 if session.ws_auth_node_id is not None and real_id != session.ws_auth_node_id:
                     raise OpsletError(
@@ -1300,9 +1498,11 @@ class ConsoleHub:
                 prev = self._sessions.get(real_id)
                 if prev is not None and prev is not session:
                     prev_was_notified = prev.online_notified
+                    prev_close_ws = prev.close_ws_fn
                     prev.online = False
                     prev.online_notified = False
                     prev.ws_session_token = None
+                    prev.close_ws_fn = None
                     prev.send_ctrl_fn = None
                     prev.send_frame_fn = None
                     prev.cancel_poll_waiter()
@@ -1315,35 +1515,47 @@ class ConsoleHub:
                 self._sessions[real_id] = session
             if session.ws_auth_node_id is None and session.node_id:
                 session.ws_auth_node_id = session.node_id
-            session.metadata.update(data)
-            if prev_to_notify_offline is not None:
-                await self._notify_offline(prev_to_notify_offline)
-            if session.online and not session.online_notified:
+            _merge_metadata(session.metadata, data, session.node_id)
+            self._invoke_close_ws(prev_close_ws, "websocket agent reconnected")
+            if prev_to_notify_offline is not None and not self._closed:
+                self._notify_offline(prev_to_notify_offline)
+            if (
+                self._is_active_ws_token(session, token)
+                and session.online
+                and not session.online_notified
+            ):
                 session.online_notified = True
-                await self._notify_online(session)
-            return
+                self._notify_online(session)
+            return True
         await self._handle_envelope(session, env)
+        return True
 
-    async def handle_ws_binary(self, session: _NodeSession, data: bytes) -> None:
+    async def handle_ws_binary(
+        self, session: _NodeSession, data: bytes, token: object | None = None
+    ) -> bool:
+        if not self._is_active_ws_token(session, token):
+            return False
         session.touch()
         frame = Frame.decode_one(data)
         await self._dispatch_frame(session, frame)
+        return True
 
     async def unregister_ws_connection(
         self, session: _NodeSession, token: object
     ) -> None:
-        if session.ws_session_token is not token:
+        if self._closed or session.ws_session_token is not token:
             return
         was_notified = session.online_notified
         session.mark_offline()
         session.send_ctrl_fn = None
         session.send_frame_fn = None
         session.ws_session_token = None
+        session.close_ws_fn = None
         session.fail_active("websocket agent disconnected")
         if self.offline_session_ttl_ms > 0:
             self._ensure_http_reaper()
         if was_notified:
-            await self._notify_offline(session)
+            self._notify_offline(session)
 
     # ------------------------------------------------------------------
     # MQTT bridge hooks
@@ -1360,11 +1572,11 @@ class ConsoleHub:
         s.send_ctrl_fn = send_ctrl
         s.send_frame_fn = send_frame
         if metadata:
-            s.metadata.update(metadata)
+            _merge_metadata(s.metadata, metadata, s.node_id)
         s.touch()
         if not s.online_notified:
             s.online_notified = True
-            await self._notify_online(s)
+            self._notify_online(s)
         return NodeHandle(self, s)
 
     async def handle_mqtt_ctrl(self, node_id: str, raw_json: str | bytes) -> None:
@@ -1375,13 +1587,14 @@ class ConsoleHub:
         env = Envelope.from_json(raw_json)
         if env.type == "event" and env.op == "sys.hello":
             data = env.data if isinstance(env.data, dict) else {}
-            body_node_id = str(data.get("node_id") or "").strip()
+            raw_node_id = data.get("node_id")
+            body_node_id = raw_node_id.strip() if isinstance(raw_node_id, str) else ""
             if body_node_id and body_node_id != node_id:
                 return
-            s.metadata.update(data)
+            _merge_metadata(s.metadata, data, s.node_id)
             if not s.online_notified:
                 s.online_notified = True
-                await self._notify_online(s)
+                self._notify_online(s)
             return
         await self._handle_envelope(s, env)
 
@@ -1394,6 +1607,8 @@ class ConsoleHub:
         await self._dispatch_frame(s, frame)
 
     async def set_mqtt_node_offline(self, node_id: str) -> None:
+        if self._closed:
+            return
         s = self._sessions.get(node_id)
         if s is None or s.transport_type != "mqtt":
             return
@@ -1405,7 +1620,7 @@ class ConsoleHub:
         if self.offline_session_ttl_ms > 0:
             self._ensure_http_reaper()
         if was_online:
-            await self._notify_offline(s)
+            self._notify_offline(s)
 
     def reset_mqtt_node_session(
         self, node_id: str, reason: str = "MQTT session reset by agent"
@@ -1524,21 +1739,49 @@ class ConsoleHub:
         await self.close()
 
     async def close(self) -> None:
-        if self._http_reaper_task is not None:
-            t = self._http_reaper_task
-            self._http_reaper_task = None
-            if not t.done():
-                t.cancel()
-                try:
-                    await t
-                except asyncio.CancelledError:
-                    pass
-        for s in list(self._sessions.values()):
+        self._closed = True
+        reaper_task = self._http_reaper_task
+        self._http_reaper_task = None
+        if reaper_task is not None and not reaper_task.done():
+            reaper_task.cancel()
+        sessions = list(self._sessions.values())
+        self._sessions.clear()
+        for s in sessions:
+            old_close_ws = s.close_ws_fn
+            s.mark_offline()
+            s.ws_session_token = None
+            s.send_ctrl_fn = None
+            s.send_frame_fn = None
+            s.close_ws_fn = None
             s.cancel_poll_waiter()
             s.fail_active("console hub closed")
-        self._sessions.clear()
+            self._invoke_close_ws(old_close_ws, "console hub closed")
         close_err = OpsletError(ErrorCode.INTERNAL_ERROR, "console hub closed")
         for _, fut in self._node_waiters:
             if not fut.done():
                 fut.set_exception(close_err)
         self._node_waiters.clear()
+        if reaper_task is not None and not reaper_task.done():
+            try:
+                await reaper_task
+            except asyncio.CancelledError:
+                pass
+        current = asyncio.current_task()
+        cb_tasks = [t for t in self._callback_tasks if t is not current]
+        self._callback_tasks.clear()
+        for t in cb_tasks:
+            if not t.done():
+                t.cancel()
+        if cb_tasks:
+            await asyncio.gather(*cb_tasks, return_exceptions=True)
+        close_ws_tasks = [t for t in self._close_ws_tasks if t is not current]
+        self._close_ws_tasks.clear()
+        if close_ws_tasks:
+            try:
+                await asyncio.gather(*close_ws_tasks, return_exceptions=True)
+            except asyncio.CancelledError:
+                for t in close_ws_tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*close_ws_tasks, return_exceptions=True)
+                raise

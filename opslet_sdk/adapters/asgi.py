@@ -11,6 +11,7 @@ import hmac
 import json
 import logging
 import threading
+import time
 from typing import Any, Awaitable, BinaryIO, Callable
 
 from ..console import ConsoleHub, StagedFile
@@ -255,6 +256,41 @@ def _parse_range_header(range_hdr: str, total_size: int) -> tuple[int, int] | No
     return start, end
 
 
+def _http_status_for_error_code(code: int) -> int:
+    if code == ErrorCode.FORBIDDEN:
+        return 403
+    if code == ErrorCode.BUSY:
+        return 503
+    if code == ErrorCode.INTERNAL_ERROR:
+        return 500
+    return 400
+
+
+def _normalize_request_path(raw: str) -> str | None:
+    target = raw.split("?", 1)[0]
+    if not target:
+        return None
+    if target.startswith("/"):
+        return target
+    lower = target.lower()
+    if lower.startswith("http://"):
+        rest = target[7:]
+    elif lower.startswith("https://"):
+        rest = target[8:]
+    else:
+        return None
+    slash_idx = rest.find("/")
+    if slash_idx >= 0:
+        authority = rest[:slash_idx]
+        path_part = rest[slash_idx:]
+    else:
+        authority = rest
+        path_part = "/"
+    if not authority or any(ch.isspace() or ch in "#\\" for ch in authority):
+        return None
+    return path_part
+
+
 def create_asgi_app(
     hub: ConsoleHub,
     *,
@@ -274,34 +310,44 @@ def create_asgi_app(
     """
     norm_prefix = prefix.rstrip("/")
 
-    def _extract_subpath(scope: ASGIScope) -> str | None:
-        path = str(scope.get("path") or "/")
+    def _extract_paths(scope: ASGIScope) -> tuple[str | None, str]:
         root_path = str(scope.get("root_path") or "").rstrip("/")
-        if root_path and (path == root_path or path.startswith(root_path + "/")):
-            path = path[len(root_path) :] or "/"
+        raw_path_bytes = scope.get("raw_path")
+        if isinstance(raw_path_bytes, (bytes, bytearray)) and raw_path_bytes:
+            norm_path = _normalize_request_path(bytes(raw_path_bytes).decode("latin-1"))
+        else:
+            norm_path = _normalize_request_path(str(scope.get("path") or "/"))
+        if norm_path is None:
+            return None, "/"
+
+        if root_path and norm_path != root_path and not norm_path.startswith(root_path + "/"):
+            full_path = f"{root_path}{norm_path}"
+        else:
+            full_path = norm_path
+
+        route_path = norm_path
+        if root_path and (route_path == root_path or route_path.startswith(root_path + "/")):
+            route_path = route_path[len(root_path) :] or "/"
         if norm_prefix:
-            if not path.startswith(norm_prefix + "/") and path != norm_prefix:
-                return None
-            return path[len(norm_prefix) :] or "/"
-        return path
+            if not route_path.startswith(norm_prefix + "/") and route_path != norm_prefix:
+                return None, full_path
+            return route_path[len(norm_prefix) :] or "/", full_path
+        return route_path, full_path
+
+    def _extract_subpath(scope: ASGIScope) -> str | None:
+        subpath, _ = _extract_paths(scope)
+        return subpath
 
     async def _handle_http(scope: ASGIScope, receive: ASGIReceive, send: ASGISend) -> None:
-        subpath = _extract_subpath(scope)
-        if subpath is None:
+        subpath, full_path = _extract_paths(scope)
+        if subpath is None or (
+            subpath not in ("/poll", "/reply", "/frames")
+            and not subpath.startswith("/file/")
+        ):
             await _send_error(send, 404, ErrorCode.NOT_FOUND, "not found")
             return
 
         method = str(scope.get("method") or "GET").upper()
-        raw_path_bytes = scope.get("raw_path")
-        if isinstance(raw_path_bytes, (bytes, bytearray)) and raw_path_bytes:
-            full_path = bytes(raw_path_bytes).split(b"?", 1)[0].decode("latin-1") or "/"
-        else:
-            sc_path = str(scope.get("path") or "/")
-            sc_root = str(scope.get("root_path") or "").rstrip("/")
-            if sc_root and not sc_path.startswith(sc_root + "/") and sc_path != sc_root:
-                full_path = f"{sc_root}{sc_path}"
-            else:
-                full_path = sc_path
         qs_raw = scope.get("query_string")
         raw_query = bytes(qs_raw).decode("latin-1") if isinstance(qs_raw, (bytes, bytearray)) else ""
         node_id = (_get_header(scope, b"x-node-id") or "").strip()
@@ -456,7 +502,7 @@ def create_asgi_app(
                 if not disconnect_ev.is_set():
                     await _send_json(send, 200, res, req_ctx=req_ctx)
             except OpsletError as exc:
-                status = 403 if exc.code == ErrorCode.FORBIDDEN else 400
+                status = _http_status_for_error_code(exc.code)
                 await _send_error(send, status, exc.code, exc.msg, op="agent.poll", req_ctx=req_ctx)
             except (UnicodeDecodeError, ValueError, TypeError) as exc:
                 await _send_error(
@@ -473,7 +519,7 @@ def create_asgi_app(
                 res = await hub.handle_http_reply(node_id, body)
                 await _send_json(send, 200, res, req_ctx=req_ctx)
             except OpsletError as exc:
-                status = 403 if exc.code == ErrorCode.FORBIDDEN else 400
+                status = _http_status_for_error_code(exc.code)
                 await _send_error(
                     send, status, exc.code, exc.msg, op="agent.reply", req_ctx=req_ctx
                 )
@@ -489,7 +535,7 @@ def create_asgi_app(
                 await hub.handle_http_frames(node_id, raw_body)
                 await _send_json(send, 200, {"ok": True}, req_ctx=req_ctx)
             except OpsletError as exc:
-                status = 403 if exc.code == ErrorCode.FORBIDDEN else 400
+                status = _http_status_for_error_code(exc.code)
                 await _send_error(
                     send, status, exc.code, exc.msg, op="agent.frames", req_ctx=req_ctx
                 )
@@ -524,8 +570,25 @@ def create_asgi_app(
                 return
 
             try:
-                if staged.activity_event is not None:
-                    staged.activity_event.set()
+                loop = asyncio.get_running_loop()
+                activity_interval = max(0.0, staged.activity_interval_sec)
+                last_activity = time.monotonic()
+
+                def _signal_activity() -> None:
+                    ev = staged.activity_event
+                    if ev is not None:
+                        ev.set()
+
+                def _touch_activity() -> None:
+                    nonlocal last_activity
+                    if staged.activity_event is None:
+                        return
+                    now = time.monotonic()
+                    if now - last_activity >= activity_interval:
+                        last_activity = now
+                        _signal_activity()
+
+                _signal_activity()
                 fresh_pre_ok, live_mtime_ms = await asyncio.to_thread(staged.check_source_fresh)
                 if not fresh_pre_ok:
                     await _send_error(
@@ -607,7 +670,7 @@ def create_asgi_app(
                         return chacha20_xor(file_enc_key, file_enc_nonce, data)
                     return data
 
-                def _hash_range() -> tuple[str, int]:
+                def _hash_range() -> tuple[str, int, float]:
                     h = hashlib.sha256()
                     enc1 = (
                         ChaCha20Stream(file_enc_key, file_enc_nonce, 0)
@@ -615,10 +678,19 @@ def create_asgi_app(
                         else None
                     )
                     n = 0
+                    hash_last_act = last_activity
                     for part in staged.iter_range(start, end, 65536):
                         h.update(enc1.update(part) if enc1 is not None else part)
                         n += len(part)
-                    return h.hexdigest(), n
+                        if staged.activity_event is not None:
+                            now = time.monotonic()
+                            if now - hash_last_act >= activity_interval:
+                                hash_last_act = now
+                                try:
+                                    loop.call_soon_threadsafe(_signal_activity)
+                                except RuntimeError:
+                                    pass
+                    return h.hexdigest(), n, hash_last_act
 
                 buffered_chunk: bytes | None = None
                 if length <= 1024 * 1024:
@@ -635,7 +707,7 @@ def create_asgi_app(
                         return
                     chunk_sha = sha256_hex(buffered_chunk)
                 else:
-                    chunk_sha, hashed_len = await asyncio.to_thread(_hash_range)
+                    chunk_sha, hashed_len, last_activity = await asyncio.to_thread(_hash_range)
                     if hashed_len < length:
                         await _send_error(
                             send,
@@ -685,10 +757,12 @@ def create_asgi_app(
                             chunk = await asyncio.to_thread(reader.read_chunk)
                             if chunk is None:
                                 break
+                            _touch_activity()
                             sent_bytes += len(chunk)
                             wire_chunk = enc2.update(chunk) if enc2 is not None else chunk
                             more = sent_bytes < length
                             await send({"type": "http.response.body", "body": wire_chunk, "more_body": more})
+                            _touch_activity()
                         if sent_bytes < length:
                             raise OSError(
                                 f"staged file truncated during transfer: expected {length} bytes, read {sent_bytes}"
@@ -716,10 +790,26 @@ def create_asgi_app(
 
         await send({"type": "websocket.accept"})
         send_lock = asyncio.Lock()
+        close_sent = False
+        close_event = asyncio.Event()
+        forced_close_code = 1000
 
         async def _send_close(code: int) -> None:
+            nonlocal close_sent
             async with send_lock:
-                await send({"type": "websocket.close", "code": code})
+                if close_sent:
+                    return
+                close_sent = True
+                try:
+                    await send({"type": "websocket.close", "code": code})
+                except Exception:
+                    pass
+
+        def _request_close(code: int = 1000) -> None:
+            nonlocal forced_close_code
+            if not close_event.is_set():
+                forced_close_code = code
+                close_event.set()
 
         # Authenticated reverse WS: Binary-only 2-step handshake + outer security record layer
         loop = asyncio.get_running_loop()
@@ -814,6 +904,10 @@ def create_asgi_app(
         token = None
         try:
             while True:
+                if close_event.is_set():
+                    await _send_close(forced_close_code)
+                    break
+
                 if session is None:
                     rem = hs_deadline - loop.time()
                     if rem <= 0:
@@ -825,7 +919,31 @@ def create_asgi_app(
                         await _send_close(4401)
                         break
                 else:
-                    event = await receive()
+                    recv_task = asyncio.create_task(receive())
+                    close_task = asyncio.create_task(close_event.wait())
+                    try:
+                        done, pending = await asyncio.wait(
+                            {recv_task, close_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    except BaseException:
+                        recv_task.cancel()
+                        close_task.cancel()
+                        await asyncio.gather(recv_task, close_task, return_exceptions=True)
+                        raise
+                    for p in pending:
+                        p.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    if close_event.is_set():
+                        if recv_task in done and not recv_task.cancelled():
+                            try:
+                                recv_task.result()
+                            except Exception:
+                                pass
+                        await _send_close(forced_close_code)
+                        break
+                    event = recv_task.result()
 
                 ev_type = event["type"]
                 if ev_type == "websocket.disconnect":
@@ -908,15 +1026,27 @@ def create_asgi_app(
                             _send_sec_binary,
                             auth_node_id=nid,
                             defer_online_notify=True,
+                            close_ws=_request_close,
                         )
                         newly_registered = True
 
                     if rec_type == RecType.DATA_CTRL:
-                        await hub.handle_ws_text(session, payload.decode("utf-8", errors="strict"))
+                        accepted = await hub.handle_ws_text(
+                            session, payload.decode("utf-8", errors="strict"), token=token
+                        )
+                        if not accepted:
+                            await _send_close(forced_close_code)
+                            break
                     elif rec_type == RecType.DATA_FRAME:
-                        await hub.handle_ws_binary(session, payload)
+                        accepted = await hub.handle_ws_binary(session, payload, token=token)
+                        if not accepted:
+                            await _send_close(forced_close_code)
+                            break
                     if newly_registered:
-                        await hub.ensure_ws_online_notified(session)
+                        accepted = await hub.ensure_ws_online_notified(session, token=token)
+                        if not accepted:
+                            await _send_close(forced_close_code)
+                            break
                 except (OpsletError, UnicodeDecodeError, ValueError, TypeError) as exc:
                     close_code = (
                         4403
@@ -925,6 +1055,8 @@ def create_asgi_app(
                         if isinstance(exc, OpsletError) and exc.code == ErrorCode.UNAUTHORIZED
                         else 1013
                         if isinstance(exc, OpsletError) and exc.code == ErrorCode.BUSY
+                        else 1011
+                        if isinstance(exc, OpsletError) and exc.code == ErrorCode.INTERNAL_ERROR
                         else 1002
                     )
                     await _send_close(close_code)
