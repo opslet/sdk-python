@@ -80,6 +80,7 @@ DirectClient(
     tls_ca: str | os.PathLike[str] | None = None,
     tls_cert: str | os.PathLike[str] | None = None,
     tls_key: str | os.PathLike[str] | None = None,
+    tls_key_password: str | bytes | Callable[[], str | bytes] | None = None,
     tls_insecure: bool = False,
     ssl_context: ssl.SSLContext | None = None,
     ws_ping_interval: float | None = None,
@@ -91,7 +92,7 @@ DirectClient(
 - **`url`**：受控端地址，支持 `http://`、`https://`、`ws://`、`wss://`。
 - **`token`**：节点共享密钥（SK，必填）；HTTP 请求自动执行 `OPSLET-HMAC-SHA256` 双向签名与时钟偏差自愈，WS 自动执行二进制 2 步握手与外层安全记录层封装。
 - **`encrypt`**：是否启用可选载荷加密（默认 `False`）。启用时依赖 `opslet-sdk[crypto]`（`cryptography>=42.0.0`），缺失时立即抛出 `OpsletError(ErrorCode.NOT_SUPPORTED)`；需与受控端 `--encrypt` 保持一致。
-- **`tls_ca` / `tls_cert` / `tls_key` / `tls_insecure` / `ssl_context`**：自定义 TLS 与 mTLS 配置。`tls_cert` 与 `tls_key` 须成对提供；`tls_insecure=True` 跳过证书与主机名校验；传入 `ssl_context` 时不可与上述扁平 TLS 参数混用。
+- **`tls_ca` / `tls_cert` / `tls_key` / `tls_key_password` / `tls_insecure` / `ssl_context`**：自定义 TLS 与 mTLS 配置。`tls_cert` 与 `tls_key` 须成对提供；`tls_key_password` 为可选私钥口令（仅在同时提供 `tls_cert` 与 `tls_key` 时允许传入），未提供口令而加载加密私钥时会直接抛出 `ValueError` 而非阻塞等待标准输入。`tls_insecure=True` 优先级高于 `tls_ca`：两者允许共存，启用 `tls_insecure=True` 时将跳过服务端证书与主机名校验并忽略 `tls_ca`。上述扁平 TLS 参数仅支持证书/私钥文件路径且不可与 `ssl_context` 混用；如需使用内存 PEM 内容、自定义 SNI（`servername`）或其他高级 TLS 配置，请构造自定义 `ssl.SSLContext` 并通过 `ssl_context` 参数传入。
 - **`ws_ping_interval` / `on_disconnect`**：可选 WS ping 保活间隔（秒；`None` 保持 `websockets` 默认行为，`<= 0` 关闭，`> 0` 同时作为 ping 间隔与 pong 超时）与 WS 意外断开回调（支持同步/异步函数）。
 - **`transport`**：
   - `"auto"`（默认）：若 URL 为 `ws://`/`wss://` 则仅走 WebSocket；若为 `http://`/`https://`，先尝试连接 `<ws_base>/v1/ws`（升级超时 `min(timeout, 10.0)` 秒、二进制鉴权握手超时 `5.0` 秒，单消息上限 `2 MiB`），鉴权失败（`4401` / 握手校验失败）直接抛出 `OpsletError(ErrorCode.UNAUTHORIZED)`，其他连接/握手失败则降级为 HTTP（`httpx.AsyncClient`）。
@@ -293,12 +294,13 @@ MqttBridge(
     tls_ca: str | os.PathLike[str] | None = None,
     tls_cert: str | os.PathLike[str] | None = None,
     tls_key: str | os.PathLike[str] | None = None,
+    tls_key_password: str | bytes | Callable[[], str | bytes] | None = None,
     tls_insecure: bool = False,
     ssl_context: ssl.SSLContext | None = None,
 )
 ```
 
-- **Broker URL**：支持 `mqtt://` / `ws://` 与 `mqtts://` / `ssl://` / `tls://` / `tcps://` / `wss://`（未提供自定义 TLS 参数时默认启用 `ssl.CERT_REQUIRED` 证书校验；提供 `tls_ca`/`tls_cert`/`tls_key`/`tls_insecure` 或 `ssl_context` 时走自定义 `SSLContext`），协议固定为 MQTT v3.1.1（`clean_session=True`）。
+- **Broker URL**：支持 `mqtt://` / `ws://` 与 `mqtts://` / `ssl://` / `tls://` / `tcps://` / `wss://`（未提供自定义 TLS 参数时默认启用 `ssl.CERT_REQUIRED` 证书校验；提供 `tls_ca`/`tls_cert`/`tls_key`/`tls_key_password`/`tls_insecure` 或 `ssl_context` 时走自定义 `SSLContext`，其文件路径限制、优先级及 `ssl_context` 规则与 `DirectClient` 一致），协议固定为 MQTT v3.1.1（`clean_session=True`）。
 - **订阅与发布**：订阅 `{prefix}/+/status`、`{prefix}/+/c/{controller_id}/ctrl/up`、`{prefix}/+/c/{controller_id}/stream/up`（`QoS 1`，校验 `SUBACK` 无 `0x80` 拒绝码）；下行发布至 `{prefix}/{node_id}/c/{controller_id}/ctrl/down` 与 `stream/down`。控制/状态单消息上限 `2 MiB`。
 - **多控制端与握手**：只读属性 `bridge.controller_id`；多个 `MqttBridge` 实例可同时挂载同一 Broker 操作同一节点（须使用不同 `controller_id`）。握手由控制端主动发起：`AUTH_INIT`（携带目标 `node_id`，`1.5s` 重试、总超时 `5s`）→ `AUTH_RESP` → 内部 `sys.info`（`seq=1`）转正；`channel_id = mqtt:{prefix}/{node_id}/c/{controller_id}`，AAD 绑定完整 Topic。
 - **自愈与探活**：收到 `AUTH_RESET` 经 `SecSession.verify_reset` 验签后调用 `ConsoleHub.reset_mqtt_node_session(node_id)` 失败旧挂起调用（不触发离线）并在线重握手；`status` 仅作非权威信号，`online:true/false` 均走限速（`>=3s`）签名 `sys.ping` 探活（`5s` 超时）。

@@ -80,6 +80,7 @@ DirectClient(
     tls_ca: str | os.PathLike[str] | None = None,
     tls_cert: str | os.PathLike[str] | None = None,
     tls_key: str | os.PathLike[str] | None = None,
+    tls_key_password: str | bytes | Callable[[], str | bytes] | None = None,
     tls_insecure: bool = False,
     ssl_context: ssl.SSLContext | None = None,
     ws_ping_interval: float | None = None,
@@ -91,7 +92,7 @@ DirectClient(
 - **`url`**: Agent endpoint URL; supports `http://`, `https://`, `ws://`, and `wss://`.
 - **`token`**: Node shared secret (SK, required). HTTP requests automatically perform bidirectional `OPSLET-HMAC-SHA256` signing and clock-skew self-healing; WS automatically performs the 2-step binary handshake and outer secure record-layer framing.
 - **`encrypt`**: Enable optional opt-in payload encryption (default `False`). Requires `opslet-sdk[crypto]` (`cryptography>=42.0.0`); raises `OpsletError(ErrorCode.NOT_SUPPORTED)` immediately if missing. Must match the agent's `--encrypt` setting.
-- **`tls_ca` / `tls_cert` / `tls_key` / `tls_insecure` / `ssl_context`**: Custom TLS and mTLS configuration. `tls_cert` and `tls_key` must be provided as a pair; `tls_insecure=True` skips certificate and hostname verification; `ssl_context` cannot be combined with the flat TLS parameters above.
+- **`tls_ca` / `tls_cert` / `tls_key` / `tls_key_password` / `tls_insecure` / `ssl_context`**: Custom TLS and mTLS configuration. `tls_cert` and `tls_key` must be provided as a pair; `tls_key_password` is optional (only allowed when both `tls_cert` and `tls_key` are provided), and loading an encrypted private key without `tls_key_password` fails fast with `ValueError` instead of prompting stdin. `tls_insecure=True` takes precedence over `tls_ca`: both may coexist, and when `tls_insecure=True`, server certificate and hostname verification are skipped and `tls_ca` is ignored. Flat TLS parameters only support PEM file paths and cannot be combined with `ssl_context`; for in-memory PEM data, custom SNI (`servername`), or other advanced TLS settings, construct a custom `ssl.SSLContext` and pass it via `ssl_context`.
 - **`ws_ping_interval` / `on_disconnect`**: Optional WS ping keepalive interval in seconds (`None` keeps the `websockets` default, `<= 0` disables pings, `> 0` sets both ping interval and pong timeout) and unexpected WS disconnect callback (supports sync or async callables).
 - **`transport`**:
   - `"auto"` (default): Uses WebSocket only for `ws://`/`wss://` URLs. For `http://`/`https://` URLs, attempts `<ws_base>/v1/ws` first (upgrade timeout `min(timeout, 10.0)` s, binary auth handshake timeout `5.0` s, single message limit `2 MiB`). Authentication failures (`4401` / handshake verification failure) raise `OpsletError(ErrorCode.UNAUTHORIZED)` directly; all other connection or handshake failures fall back to HTTP (`httpx.AsyncClient`).
@@ -293,12 +294,13 @@ MqttBridge(
     tls_ca: str | os.PathLike[str] | None = None,
     tls_cert: str | os.PathLike[str] | None = None,
     tls_key: str | os.PathLike[str] | None = None,
+    tls_key_password: str | bytes | Callable[[], str | bytes] | None = None,
     tls_insecure: bool = False,
     ssl_context: ssl.SSLContext | None = None,
 )
 ```
 
-- **Broker URL**: Supports `mqtt://` / `ws://` and `mqtts://` / `ssl://` / `tls://` / `tcps://` / `wss://` (enables `ssl.CERT_REQUIRED` certificate verification by default when no custom TLS options are provided; uses a custom `SSLContext` when `tls_ca`/`tls_cert`/`tls_key`/`tls_insecure` or `ssl_context` is supplied). Fixed to MQTT v3.1.1 (`clean_session=True`).
+- **Broker URL**: Supports `mqtt://` / `ws://` and `mqtts://` / `ssl://` / `tls://` / `tcps://` / `wss://` (enables `ssl.CERT_REQUIRED` certificate verification by default when no custom TLS options are provided; uses a custom `SSLContext` when `tls_ca`/`tls_cert`/`tls_key`/`tls_key_password`/`tls_insecure` or `ssl_context` is supplied, following the same file-path, precedence, and `ssl_context` rules as `DirectClient`). Fixed to MQTT v3.1.1 (`clean_session=True`).
 - **Subscriptions & publishing**: Subscribes to `{prefix}/+/status`, `{prefix}/+/c/{controller_id}/ctrl/up`, and `{prefix}/+/c/{controller_id}/stream/up` (`QoS 1`, verifying `SUBACK` has no `0x80` rejection codes); publishes downlink traffic to `{prefix}/{node_id}/c/{controller_id}/ctrl/down` and `stream/down`. Control and status messages are capped at `2 MiB`.
 - **Multi-controller & handshake**: Exposes readonly `bridge.controller_id`. Multiple `MqttBridge` instances can share the same broker and operate on the same node concurrently (using distinct `controller_id` values). Handshake is controller-initiated: `AUTH_INIT` (carries target `node_id`, retried every `1.5s`, total timeout `5s`) -> `AUTH_RESP` -> internal `sys.info` (`seq=1`) to promote the session; `channel_id = mqtt:{prefix}/{node_id}/c/{controller_id}`, with AAD bound to the exact topic.
 - **Self-healing & liveness probing**: Upon receiving `AUTH_RESET`, verifies it via `SecSession.verify_reset`, calls `ConsoleHub.reset_mqtt_node_session(node_id)` to fail pending calls on the stale session (without triggering offline), and re-handshakes online. `status` is treated purely as a non-authoritative signal; both `online:true` and `online:false` trigger rate-limited (`>=3s`) signed `sys.ping` probes (`5s` timeout).

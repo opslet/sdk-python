@@ -126,6 +126,7 @@ class DirectClient:
         tls_ca: str | os.PathLike[str] | None = None,
         tls_cert: str | os.PathLike[str] | None = None,
         tls_key: str | os.PathLike[str] | None = None,
+        tls_key_password: str | bytes | Callable[[], str | bytes] | None = None,
         tls_insecure: bool = False,
         ssl_context: ssl.SSLContext | None = None,
         encrypt: bool = False,
@@ -155,6 +156,7 @@ class DirectClient:
             tls_ca=tls_ca,
             tls_cert=tls_cert,
             tls_key=tls_key,
+            tls_key_password=tls_key_password,
             tls_insecure=tls_insecure,
             ssl_context=ssl_context,
         )
