@@ -272,13 +272,14 @@ class RemoteTask:
         )
         self._on_cleanup = on_cleanup
         self._stdin_seq = 0
+        self._stdin_lock = asyncio.Lock()
 
         self._output_chunks: list[tuple[Literal["stdout", "stderr"], bytes]] = []
         self._captured_bytes = 0
         self._output_truncated = False
-        self._output_queue: asyncio.Queue[OutputChunk | None] | None = None
-        self._stdout_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        self._stderr_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._output_subscribers: set[
+            asyncio.Queue[tuple[Literal["stdout", "stderr"], bytes] | None]
+        ] = set()
         self._eof_event = asyncio.Event()
         self._exit_event = asyncio.Event()
         self._exit_data: dict[str, Any] | None = None
@@ -296,16 +297,13 @@ class RemoteTask:
     def _close_output_queue(self) -> None:
         if not self._closed_queue:
             self._closed_queue = True
-            if self._output_queue is not None:
-                rem_out = self._stdout_decoder.decode(b"", final=True)
-                if rem_out:
-                    self._output_queue.put_nowait(OutputChunk("stdout", b"", rem_out))
-                rem_err = self._stderr_decoder.decode(b"", final=True)
-                if rem_err:
-                    self._output_queue.put_nowait(OutputChunk("stderr", b"", rem_err))
-                self._output_queue.put_nowait(None)
+            for q in self._output_subscribers:
+                q.put_nowait(None)
+            self._output_subscribers.clear()
 
     def _record_output(self, stream: Literal["stdout", "stderr"], data: bytes) -> None:
+        if self._closed_queue:
+            return
         if self._capture_output:
             if self._max_output_bytes is None:
                 self._output_chunks.append((stream, data))
@@ -320,9 +318,10 @@ class RemoteTask:
                         self._output_truncated = True
                 else:
                     self._output_truncated = True
-        if self._output_queue is not None:
-            dec = self._stdout_decoder if stream == "stdout" else self._stderr_decoder
-            self._output_queue.put_nowait(OutputChunk(stream, data, dec.decode(data, final=False)))
+        if self._output_subscribers:
+            item = (stream, data)
+            for q in self._output_subscribers:
+                q.put_nowait(item)
 
     def _fail_task(self, err: OpsletError) -> None:
         if self._poller_task is not None and not self._poller_task.done():
@@ -335,7 +334,7 @@ class RemoteTask:
         self._run_cleanup()
 
     async def on_frame(self, frame: Frame) -> None:
-        if self._error is not None:
+        if self._error is not None or self._closed_queue:
             return
         if frame.kind not in (StreamKind.STDOUT, StreamKind.STDERR):
             return
@@ -393,10 +392,10 @@ class RemoteTask:
             self._poller_task.cancel()
         if self._exit_data is None and self._error is None:
             self._error = OpsletError(ErrorCode.INTERNAL_ERROR, reason)
-            self._eof_event.set()
-            self._exit_event.set()
-            self._close_output_queue()
-            self._run_cleanup()
+        self._eof_event.set()
+        self._exit_event.set()
+        self._close_output_queue()
+        self._run_cleanup()
 
     def _start_http_log_poller(
         self,
@@ -438,10 +437,11 @@ class RemoteTask:
                 self._close_output_queue()
                 raise
             except Exception as exc:
-                if isinstance(exc, OpsletError):
-                    self._error = exc
-                else:
-                    self._error = OpsletError(ErrorCode.INTERNAL_ERROR, str(exc))
+                if self._error is None:
+                    if isinstance(exc, OpsletError):
+                        self._error = exc
+                    else:
+                        self._error = OpsletError(ErrorCode.INTERNAL_ERROR, str(exc))
                 self._eof_event.set()
                 self._exit_event.set()
                 self._close_output_queue()
@@ -450,58 +450,59 @@ class RemoteTask:
         self._poller_task = asyncio.create_task(_poll())
 
     async def write_stdin(self, data: str | bytes | bytearray = "", eof: bool = False) -> None:
-        raw: bytes
-        if isinstance(data, (bytes, bytearray)):
-            raw = bytes(data)
-            if b"\x00" not in raw:
-                try:
-                    text = raw.decode("utf-8")
+        async with self._stdin_lock:
+            raw: bytes
+            if isinstance(data, (bytes, bytearray)):
+                raw = bytes(data)
+                if b"\x00" not in raw:
+                    try:
+                        text = raw.decode("utf-8")
+                        await self._rpc(
+                            "exec.stdin",
+                            {"task_id": self.task_id, "data": text, "eof": bool(eof)},
+                        )
+                        return
+                    except UnicodeDecodeError:
+                        pass
+            else:
+                text = str(data)
+                if "\x00" not in text:
                     await self._rpc(
                         "exec.stdin",
                         {"task_id": self.task_id, "data": text, "eof": bool(eof)},
                     )
                     return
-                except UnicodeDecodeError:
-                    pass
-        else:
-            text = str(data)
-            if "\x00" not in text:
-                await self._rpc(
-                    "exec.stdin",
-                    {"task_id": self.task_id, "data": text, "eof": bool(eof)},
-                )
-                return
-            raw = text.encode("utf-8")
+                raw = text.encode("utf-8")
 
-        if self._send_stdin_frame is None:
-            raise OpsletError(
-                ErrorCode.BAD_REQUEST,
-                "binary or NUL stdin requires a streaming transport",
-            )
-        if not raw:
-            if eof:
+            if self._send_stdin_frame is None:
+                raise OpsletError(
+                    ErrorCode.BAD_REQUEST,
+                    "binary or NUL stdin requires a streaming transport",
+                )
+            if not raw:
+                if eof:
+                    frame = Frame(
+                        kind=StreamKind.STDIN,
+                        stream_id=self.stream_id,
+                        seq=self._stdin_seq,
+                        payload=b"",
+                        flags=FLAG_EOF,
+                    )
+                    self._stdin_seq += 1
+                    await self._send_stdin_frame(frame)
+                return
+            for offset in range(0, len(raw), MAX_FRAME_PAYLOAD):
+                chunk = raw[offset : offset + MAX_FRAME_PAYLOAD]
+                is_last = (offset + len(chunk)) >= len(raw)
                 frame = Frame(
                     kind=StreamKind.STDIN,
                     stream_id=self.stream_id,
                     seq=self._stdin_seq,
-                    payload=b"",
-                    flags=FLAG_EOF,
+                    payload=chunk,
+                    flags=FLAG_EOF if (is_last and eof) else 0,
                 )
                 self._stdin_seq += 1
                 await self._send_stdin_frame(frame)
-            return
-        for offset in range(0, len(raw), MAX_FRAME_PAYLOAD):
-            chunk = raw[offset : offset + MAX_FRAME_PAYLOAD]
-            is_last = (offset + len(chunk)) >= len(raw)
-            frame = Frame(
-                kind=StreamKind.STDIN,
-                stream_id=self.stream_id,
-                seq=self._stdin_seq,
-                payload=chunk,
-                flags=FLAG_EOF if (is_last and eof) else 0,
-            )
-            self._stdin_seq += 1
-            await self._send_stdin_frame(frame)
 
     async def kill(self) -> dict[str, Any]:
         return await self._rpc("exec.kill", {"task_id": self.task_id})
@@ -517,32 +518,51 @@ class RemoteTask:
         )
 
     async def output(self) -> AsyncIterator[OutputChunk]:
-        if self._output_queue is None:
-            q: asyncio.Queue[OutputChunk | None] = asyncio.Queue()
-            for stream, data in self._output_chunks:
-                dec = self._stdout_decoder if stream == "stdout" else self._stderr_decoder
-                q.put_nowait(OutputChunk(stream, data, dec.decode(data, final=False)))
-            if self._closed_queue:
-                rem_out = self._stdout_decoder.decode(b"", final=True)
-                if rem_out:
-                    q.put_nowait(OutputChunk("stdout", b"", rem_out))
-                rem_err = self._stderr_decoder.decode(b"", final=True)
-                if rem_err:
-                    q.put_nowait(OutputChunk("stderr", b"", rem_err))
-                q.put_nowait(None)
-            self._output_queue = q
-        q = self._output_queue
+        stdout_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        stderr_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+        snapshot = list(self._output_chunks)
+        snapshot_truncated = self._output_truncated
+        q: asyncio.Queue[tuple[Literal["stdout", "stderr"], bytes] | None] | None = None
+        if not self._closed_queue:
+            q = asyncio.Queue()
+            self._output_subscribers.add(q)
+
         try:
-            while True:
-                if self._closed_queue and q.empty():
-                    break
-                item = await q.get()
-                if item is None:
-                    break
-                yield item
+            for stream, data in snapshot:
+                dec = stdout_decoder if stream == "stdout" else stderr_decoder
+                yield OutputChunk(stream, data, dec.decode(data, final=False))
+
+            if q is not None and snapshot_truncated:
+                rem_out = stdout_decoder.decode(b"", final=True)
+                stdout_decoder.reset()
+                if rem_out:
+                    yield OutputChunk("stdout", b"", rem_out)
+                rem_err = stderr_decoder.decode(b"", final=True)
+                stderr_decoder.reset()
+                if rem_err:
+                    yield OutputChunk("stderr", b"", rem_err)
+
+            if q is not None:
+                while True:
+                    if self._closed_queue and q.empty():
+                        break
+                    item = await q.get()
+                    if item is None:
+                        break
+                    stream, data = item
+                    dec = stdout_decoder if stream == "stdout" else stderr_decoder
+                    yield OutputChunk(stream, data, dec.decode(data, final=False))
+
+            rem_out = stdout_decoder.decode(b"", final=True)
+            if rem_out:
+                yield OutputChunk("stdout", b"", rem_out)
+            rem_err = stderr_decoder.decode(b"", final=True)
+            if rem_err:
+                yield OutputChunk("stderr", b"", rem_err)
         finally:
-            if self._output_queue is q:
-                self._output_queue = None
+            if q is not None:
+                self._output_subscribers.discard(q)
 
     async def wait(self, *, timeout: float | None = None) -> ExecResult:
         if self._result is not None:
