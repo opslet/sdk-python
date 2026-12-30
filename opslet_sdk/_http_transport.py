@@ -210,8 +210,7 @@ class _DirectHttpTransport:
         body_sha256_hex: str | None = None,
     ) -> tuple[bool, bool, str | None, str | None]:
         full_path = f"{self._http_base_path}{path}" if self._http_base_path else path
-        resp_nonce = resp.headers.get("X-Opslet-Nonce")
-        ok, resp_ts, expected_sha = verify_http_resp(
+        ok, resp_ts, expected_sha, verified_nonce = verify_http_resp(
             self._get_token(),
             resp.status_code,
             method,
@@ -221,7 +220,7 @@ class _DirectHttpTransport:
             req_nonce,
             resp.headers.get("X-Opslet-Sig"),
             resp.headers.get("X-Opslet-Ts"),
-            resp_nonce,
+            resp.headers.get("X-Opslet-Nonce"),
             resp.headers.get("X-Opslet-Content-Sha256"),
             expected_encrypt=self._encrypt,
             actual_body_sha256_hex=body_sha256_hex,
@@ -234,7 +233,7 @@ class _DirectHttpTransport:
             if srv_ts is not None and srv_ts == resp_ts:
                 self._clock_offset_ms = srv_ts - wall_ms()
                 calibrated = True
-        return True, calibrated, expected_sha, resp_nonce
+        return True, calibrated, expected_sha, verified_nonce
 
     async def _stream_bounded_response(
         self,

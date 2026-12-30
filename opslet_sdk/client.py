@@ -40,8 +40,6 @@ from .protocol import (
 )
 from .sec import (
     HANDSHAKE_TIMEOUT_MS,
-    SEC_MAGIC,
-    SEC_OVERHEAD,
     RecType,
     SecSession,
     ensure_crypto_available,
@@ -246,10 +244,13 @@ class DirectClient:
                     ErrorCode.UNAUTHORIZED, "WS handshake rejected non-binary frame"
                 )
             resp_bytes = bytes(resp_msg)
+            rec = peek_record(resp_bytes)
             if (
-                len(resp_bytes) >= SEC_OVERHEAD
-                and resp_bytes[:2] == SEC_MAGIC
-                and resp_bytes[2] != sec.expected_ver_alg
+                rec is not None
+                and rec.flags == RecType.AUTH_RESP
+                and rec.sid != 0
+                and rec.seq == 0
+                and rec.ver_alg != sec.expected_ver_alg
             ):
                 raise OpsletError(ErrorCode.UNAUTHORIZED, "encryption mode mismatch")
             if not sec.handle_resp(self._token, "ws-dir:a2c", "ws-dir", resp_bytes):
@@ -489,20 +490,16 @@ class DirectClient:
                     close_code = 4401
                     break
                 raw = bytes(message)
-                if (
-                    len(raw) >= SEC_OVERHEAD
-                    and raw[:2] == SEC_MAGIC
-                    and raw[2] != ws_sec.expected_ver_alg
-                ):
-                    reason = "websocket protocol mode mismatch"
-                    close_code = 4401
-                    break
                 rec = peek_record(raw)
-                if rec is None:
+                if rec is None or rec.flags == RecType.STATUS:
                     _logger.debug("dropped non-record WS payload (%d bytes)", len(raw))
                     continue
                 self._maybe_expire_ws_rekey(ws_sec)
                 if rec.flags == RecType.AUTH_RESP and ws_sec.hs_in_flight:
+                    if rec.sid != 0 and rec.seq == 0 and rec.ver_alg != ws_sec.expected_ver_alg:
+                        reason = "websocket protocol mode mismatch"
+                        close_code = 4401
+                        break
                     if not ws_sec.handle_resp(self._token, "ws-dir:a2c", "ws-dir", raw):
                         reason = "invalid websocket rekey response"
                         close_code = 4401

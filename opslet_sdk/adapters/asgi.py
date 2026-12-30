@@ -19,8 +19,6 @@ from ..protocol import Envelope, ErrorCode, OpsletError
 from ..sec import (
     EMPTY_SHA256_HEX,
     HANDSHAKE_TIMEOUT_MS,
-    SEC_MAGIC,
-    SEC_OVERHEAD,
     ChaCha20Stream,
     HttpReqContext,
     HttpVerifyStatus,
@@ -1004,15 +1002,12 @@ def create_asgi_app(
             return
 
         sec = SecSession(is_agent=False, encrypt=expected_encrypt)
-        if (
-            len(init_raw) >= SEC_OVERHEAD
-            and init_raw[:2] == SEC_MAGIC
-            and init_raw[2] != sec.expected_ver_alg
-        ):
+        init_rec = peek_record(init_raw)
+        if init_rec is not None and init_rec.ver_alg != sec.expected_ver_alg:
             _logger.warning(
                 "reverse WS protocol mode mismatch for node %s got=0x%02x expected=0x%02x",
                 nid,
-                init_raw[2],
+                init_rec.ver_alg,
                 sec.expected_ver_alg,
             )
             await _send_close(4401)
@@ -1108,28 +1103,23 @@ def create_asgi_app(
                     await _send_close(1009)
                     break
 
-                if (
-                    len(raw) >= SEC_OVERHEAD
-                    and raw[:2] == SEC_MAGIC
-                    and raw[2] != sec.expected_ver_alg
-                ):
-                    _logger.warning(
-                        "reverse WS protocol mode mismatch for node %s got=0x%02x expected=0x%02x",
-                        nid,
-                        raw[2],
-                        sec.expected_ver_alg,
-                    )
-                    await _send_close(4401)
-                    break
-
                 rec = peek_record(raw)
-                if rec is None:
+                if rec is None or rec.flags == RecType.STATUS:
                     if session is None:
                         await _send_close(4401)
                         break
                     continue
 
                 if rec.flags == RecType.AUTH_INIT:
+                    if rec.sid == 0 and rec.seq == 0 and rec.ver_alg != sec.expected_ver_alg:
+                        _logger.warning(
+                            "reverse WS protocol mode mismatch for node %s got=0x%02x expected=0x%02x",
+                            nid,
+                            rec.ver_alg,
+                            sec.expected_ver_alg,
+                        )
+                        await _send_close(4401)
+                        break
                     try:
                         rekey_sk = await hub.resolve_secret(nid)
                     except Exception as exc:
@@ -1166,6 +1156,12 @@ def create_asgi_app(
 
                 ustatus, rec_type, payload, _ = sec.unwrap_data(rx_aad, raw)
                 if ustatus == "ver_mismatch":
+                    _logger.warning(
+                        "reverse WS protocol mode mismatch for node %s got=0x%02x expected=0x%02x",
+                        nid,
+                        rec.ver_alg,
+                        sec.expected_ver_alg,
+                    )
                     await _send_close(4401)
                     break
                 if ustatus != "ok":

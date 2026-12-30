@@ -822,7 +822,7 @@ def verify_http_resp(
     *,
     expected_encrypt: bool = False,
     actual_body_sha256_hex: str | None = None,
-) -> tuple[bool, int | None, str | None]:
+) -> tuple[bool, int | None, str | None, str | None]:
     parsed_sig = parse_auth_sig_ex(hdr_sig)
     resp_ts = parse_u64_strict(hdr_ts)
     if (
@@ -835,7 +835,7 @@ def verify_http_resp(
         or hdr_content_sha256 is None
         or not is_lower_hex(hdr_content_sha256, 64)
     ):
-        return False, None, None
+        return False, None, None, None
     provided_sig = parsed_sig[1]
 
     try:
@@ -853,17 +853,17 @@ def verify_http_resp(
             encrypt=bool(expected_encrypt),
         )
     except ValueError:
-        return False, None, None
+        return False, None, None, None
     if not hmac.compare_digest(provided_sig, expected_sig):
-        return False, None, None
+        return False, None, None, None
 
     if actual_body_sha256_hex is not None:
         if not is_lower_hex(actual_body_sha256_hex, 64) or not hmac.compare_digest(
             actual_body_sha256_hex, hdr_content_sha256
         ):
-            return False, None, None
+            return False, None, None, None
 
-    return True, resp_ts, hdr_content_sha256
+    return True, resp_ts, hdr_content_sha256, hdr_nonce
 
 
 # =========================================================================
@@ -924,7 +924,9 @@ def peek_record(data: bytes) -> SecRecord | None:
     magic, ver_alg, flags, sid, seq = _REC_HDR_STRUCT.unpack_from(data, 0)
     if magic != SEC_MAGIC or ver_alg not in (SEC_VER_ALG, SEC_VER_ALG_AEAD):
         return None
-    if (flags & 0xF8) != 0 or flags < RecType.AUTH_INIT or flags > RecType.DATA_FRAME:
+    if (flags & 0xF8) != 0 or flags < RecType.AUTH_INIT or flags > RecType.STATUS:
+        return None
+    if flags == RecType.STATUS and ver_alg != SEC_VER_ALG_AEAD:
         return None
     return SecRecord(
         flags=flags,
@@ -964,7 +966,7 @@ def seal_record(
 
 
 def verify_record_mac(data: bytes, key: bytes, aad: str | bytes) -> bool:
-    if len(data) < SEC_OVERHEAD:
+    if not key or len(data) < SEC_OVERHEAD:
         return False
     expected = _compute_rec_mac(key, aad, data[:-SEC_MAC_SIZE])
     return hmac.compare_digest(expected, data[-SEC_MAC_SIZE:])
@@ -1045,9 +1047,14 @@ def open_mqtt_status(sk: str | bytes, status_topic: str, pkt: bytes) -> bytes | 
         return None
     if pkt[0:2] != SEC_MAGIC or pkt[2] != SEC_VER_ALG_AEAD or pkt[3] != int(RecType.STATUS):
         return None
+    if not status_topic:
+        return None
+    ctx_aad = f"mqtt:status:{status_topic}".encode("utf-8")
+    if len(ctx_aad) > 0xFFFF:
+        return None
     ensure_crypto_available()
     sk_bytes = sk.encode("utf-8") if isinstance(sk, str) else sk
-    if not sk_bytes or not status_topic:
+    if not sk_bytes:
         return None
     hdr20 = pkt[:SEC_HDR_SIZE]
     salt_bytes = pkt[4:SEC_HDR_SIZE]
@@ -1056,7 +1063,6 @@ def open_mqtt_status(sk: str | bytes, status_topic: str, pkt: bytes) -> bytes | 
     okm = hkdf_expand(prk, info, SEC_KEY_SIZE + SEC_AEAD_NONCE_SIZE)
     k_status = okm[:SEC_KEY_SIZE]
     nonce12 = okm[SEC_KEY_SIZE:]
-    ctx_aad = f"mqtt:status:{status_topic}".encode("utf-8")
     return aead_open(
         k_status,
         nonce12,
@@ -1398,17 +1404,15 @@ class SecSession:
         *,
         now_ms: int | None = None,
     ) -> tuple[Literal["ok", "unknown_sid", "ver_mismatch", "err"], int, bytes, int]:
-        if len(pkt) >= SEC_OVERHEAD and pkt[:2] == SEC_MAGIC and pkt[2] != self.expected_ver_alg:
-            return "ver_mismatch", 0, b"", 0
         rec = peek_record(pkt)
         if rec is None:
             return "err", 0, b"", 0
-        if rec.ver_alg != self.expected_ver_alg:
-            return "ver_mismatch", 0, b"", 0
         if rec.flags not in (RecType.DATA_CTRL, RecType.DATA_FRAME):
             return "err", 0, b"", 0
         if rec.sid == 0 or rec.seq == 0:
             return "err", 0, b"", 0
+        if rec.ver_alg != self.expected_ver_alg:
+            return "ver_mismatch", 0, b"", 0
 
         now = mono_ms() if now_ms is None else now_ms
         if self._pending_slots:

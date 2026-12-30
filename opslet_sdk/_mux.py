@@ -10,7 +10,7 @@ import logging
 from collections import deque
 from typing import TYPE_CHECKING, Any, Callable
 
-from .protocol import Envelope, ErrorCode, Frame, OpsletError, StreamKind, _safe_int
+from .protocol import Envelope, ErrorCode, Frame, OpsletError, StreamKind
 
 if TYPE_CHECKING:
     from .client import RemoteTask
@@ -351,9 +351,15 @@ class _StreamMux:
                 f"early frame buffer exceeded limit ({_MAX_EARLY_FRAMES_PER_STREAM})",
             )
 
+    @staticmethod
+    def _extract_stream_id(v: Any) -> int:
+        if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 0xFFFFFFFF:
+            return v
+        return 0
+
     async def deliver_event(self, env: Envelope) -> bool:
         data = env.data or {}
-        sid = _safe_int(data.get("stream_id"), 0)
+        sid = self._extract_stream_id(data.get("stream_id"))
         if env.op == "exec.exit":
             task = self.stream_tasks.get(sid)
             if task is not None:
@@ -395,7 +401,7 @@ class _StreamMux:
 
     async def dispatch_event(self, env: Envelope) -> None:
         data = env.data or {}
-        sid = _safe_int(data.get("stream_id"), 0)
+        sid = self._extract_stream_id(data.get("stream_id"))
         gen = self._reset_gen
         if sid > 0:
             no_flusher_yields = 0
