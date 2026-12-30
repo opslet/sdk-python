@@ -25,6 +25,7 @@ from opslet_sdk import (
 )
 from opslet_sdk.adapters.asgi import create_asgi_app
 from opslet_sdk.console import StagedFile
+from opslet_sdk.protocol import FLAG_EOF
 from opslet_sdk.sec import (
     EMPTY_SHA256_HEX,
     RecType,
@@ -2238,5 +2239,555 @@ async def test_asgi_error_code_mapping_raw_path_routing_absolute_form_and_root_p
             hub.handle_http_poll = orig_poll  # type: ignore[method-assign]
             hub.handle_http_reply = orig_reply  # type: ignore[method-assign]
             hub.handle_http_frames = orig_frames  # type: ignore[method-assign]
+    finally:
+        await hub.close()
+
+
+async def test_console_stream_and_http_file_transfer_transport_switch_and_session_invalidation(
+    tmp_path: Path,
+) -> None:
+    hub = ConsoleHub(token=TOKEN, long_poll_ms=0, rpc_timeout=0.5, xfer_timeout=0.5)
+
+    async def _noop_bin(_data: bytes) -> None:
+        return None
+
+    try:
+        # 1. WS -> reverse HTTP direct switch during put_file (online stays True, send_frame_fn cleared)
+        put_init_count = 0
+        switched = False
+        ws_sess1_holder: list[Any] = []
+
+        async def _ws_text1(text: str) -> None:
+            nonlocal put_init_count, switched
+            env = Envelope.from_json(text)
+            if env.type == "req" and env.op == "file.put.init":
+                put_init_count += 1
+                asyncio.create_task(
+                    hub.handle_ws_text(
+                        ws_sess1_holder[0],
+                        Envelope.resp_ok(
+                            env.id,
+                            "file.put.init",
+                            {
+                                "xfer_id": "x-put-fb-1",
+                                "stream_id": 701,
+                                "resume_id": "res-put-fb-1",
+                                "chunk_size": 32768,
+                                "window": 4,
+                            },
+                        ).to_json(),
+                    )
+                )
+            elif env.type == "event" and env.op == "file.seg.hash" and not switched:
+                switched = True
+                asyncio.create_task(
+                    hub.handle_http_poll("node-put-fb", {"node": {"node_id": "node-put-fb"}})
+                )
+
+        ws_sess1, _ = await hub.register_ws_connection("node-put-fb", _ws_text1, _noop_bin)
+        ws_sess1_holder.append(ws_sess1)
+        node1 = hub.get_node("node-put-fb")
+        with pytest.raises(OpsletError) as exc1:
+            await node1.put_file(b"stream-put-http-fallback", "/tmp/a.bin", timeout=0.1)
+        assert exc1.value.code == ErrorCode.NOT_SUPPORTED
+        assert put_init_count == 1
+        assert ws_sess1.transport_type == "http"
+        assert len(ws_sess1.pending_msgs) == 1
+        assert ws_sess1.pending_msgs[0]["op"] == "file.abort"
+        assert ws_sess1.pending_msgs[0]["data"]["resume_id"] == "res-put-fb-1"
+        assert len(ws_sess1.mux.stream_senders) == 0
+        assert len(ws_sess1.pending_rpcs) == 0
+
+        # 2. WS disconnect -> reconnect on reverse HTTP while _ensure_stream_connected awaits wait_for_node
+        put_init_count2 = 0
+        disconnected2 = False
+        stop_waiter2 = False
+        ws_reg2: list[Any] = []
+
+        async def _ws_text2(text: str) -> None:
+            nonlocal put_init_count2, disconnected2
+            env = Envelope.from_json(text)
+            if env.type == "req" and env.op == "file.put.init":
+                put_init_count2 += 1
+                asyncio.create_task(
+                    hub.handle_ws_text(
+                        ws_reg2[0],
+                        Envelope.resp_ok(
+                            env.id,
+                            "file.put.init",
+                            {
+                                "xfer_id": "x-put-fb-2",
+                                "stream_id": 702,
+                                "resume_id": "res-put-fb-2",
+                                "chunk_size": 32768,
+                                "window": 4,
+                            },
+                        ).to_json(),
+                    )
+                )
+            elif env.type == "event" and env.op == "file.seg.hash" and not disconnected2:
+                disconnected2 = True
+                asyncio.create_task(hub.unregister_ws_connection(ws_reg2[0], ws_reg2[1]))
+
+        ws_sess2, ws_tok2 = await hub.register_ws_connection(
+            "node-put-reconn-http", _ws_text2, _noop_bin
+        )
+        ws_reg2.extend([ws_sess2, ws_tok2])
+        node2 = hub.get_node("node-put-reconn-http")
+
+        async def _reconnect_on_http() -> None:
+            while not stop_waiter2 and not hub._node_waiters:
+                await asyncio.sleep(0.01)
+            if not stop_waiter2:
+                await hub.handle_http_poll(
+                    "node-put-reconn-http", {"node": {"node_id": "node-put-reconn-http"}}
+                )
+
+        reconn_task2 = asyncio.create_task(_reconnect_on_http())
+        try:
+            with pytest.raises(OpsletError) as exc2:
+                await node2.put_file(b"stream-put-reconn-http", "/tmp/b.bin", timeout=0.3)
+            assert exc2.value.code == ErrorCode.NOT_SUPPORTED
+        finally:
+            stop_waiter2 = True
+            await reconn_task2
+        assert put_init_count2 == 1
+        assert ws_sess2.transport_type == "http"
+        assert len(ws_sess2.pending_msgs) == 1
+        assert ws_sess2.pending_msgs[0]["op"] == "file.abort"
+        assert ws_sess2.pending_msgs[0]["data"]["resume_id"] == "res-put-fb-2"
+        assert len(ws_sess2.mux.stream_senders) == 0
+
+        # 3. WS -> reverse HTTP switch during get_file (stream transport) fails fast and cleans up .tmp
+        get_init_count3 = 0
+        tmp_observed_before_switch = False
+        ws_sess3_holder: list[Any] = []
+        dst_dir3 = tmp_path / "ws_to_http_dir"
+        dst_dir3.mkdir()
+
+        async def _ws_text3(text: str) -> None:
+            nonlocal get_init_count3
+            env = Envelope.from_json(text)
+            if env.type == "req" and env.op == "file.get.init":
+                get_init_count3 += 1
+
+                async def _send_chunk_then_switch() -> None:
+                    nonlocal tmp_observed_before_switch
+                    await hub.handle_ws_text(
+                        ws_sess3_holder[0],
+                        Envelope.resp_ok(
+                            env.id,
+                            "file.get.init",
+                            {
+                                "xfer_id": "x-get-fb-1",
+                                "stream_id": 703,
+                                "size": 100,
+                                "chunk_size": 32768,
+                                "window": 4,
+                            },
+                        ).to_json(),
+                    )
+                    await hub.handle_ws_binary(
+                        ws_sess3_holder[0],
+                        Frame(
+                            kind=StreamKind.FILE_CHUNK,
+                            stream_id=703,
+                            seq=0,
+                            flags=0,
+                            payload=b"partial-chunk-creates-tmp",
+                        ).encode(),
+                    )
+                    tmp_observed_before_switch = any(
+                        ".tmp" in p.name for p in dst_dir3.iterdir()
+                    )
+                    await hub.handle_http_poll(
+                        "node-get-fb", {"node": {"node_id": "node-get-fb"}}
+                    )
+
+                asyncio.create_task(_send_chunk_then_switch())
+
+        ws_sess3, _ = await hub.register_ws_connection("node-get-fb", _ws_text3, _noop_bin)
+        ws_sess3_holder.append(ws_sess3)
+        node3 = hub.get_node("node-get-fb")
+        with pytest.raises(OpsletError) as exc3:
+            await node3.get_file("/tmp/c.bin", dst_dir3 / "ws_to_http.bin", timeout=0.3)
+        assert exc3.value.code == ErrorCode.NOT_SUPPORTED
+        assert tmp_observed_before_switch is True
+        assert get_init_count3 == 1
+        assert ws_sess3.transport_type == "http"
+        assert not [m for m in ws_sess3.pending_msgs if m.get("op") == "file.get.init"]
+        assert len(ws_sess3.mux.stream_receivers) == 0
+        assert list(dst_dir3.iterdir()) == []
+
+        # 4. Reverse HTTP-only get_file still recovers across HTTP offline -> online and succeeds
+        payload4 = b"reverse-http-download-ok-payload"
+        sha4 = sha256_hex(payload4)
+        await hub.handle_http_poll("node-http-only", {"node": {"node_id": "node-http-only"}})
+        node4 = hub.get_node("node-http-only")
+        sess4 = hub._sessions["node-http-only"]
+        dst4 = tmp_path / "http_only_ok.bin"
+        stop_driver4 = False
+
+        async def _drive_http_only() -> None:
+            while not stop_driver4 and not sess4.pending_msgs:
+                await asyncio.sleep(0.01)
+            if stop_driver4:
+                return
+            req1 = sess4.pop_http_msgs()[0]
+            await hub.handle_http_reply(
+                "node-http-only",
+                {
+                    "node_id": "node-http-only",
+                    "messages": [
+                        Envelope.resp_ok(
+                            req1["id"],
+                            "file.get.init",
+                            {
+                                "xfer_id": "x-http-only-1",
+                                "stream_id": 704,
+                                "size": len(payload4),
+                                "chunk_size": 32768,
+                                "window": 4,
+                            },
+                        ).to_dict()
+                    ],
+                },
+            )
+            sess4.mark_offline()
+            sess4.fail_active("transient http offline")
+
+            while not stop_driver4 and not hub._node_waiters:
+                await asyncio.sleep(0.01)
+            if stop_driver4:
+                return
+            poll_res = await hub.handle_http_poll(
+                "node-http-only", {"node": {"node_id": "node-http-only"}}
+            )
+            req2 = next(
+                (m for m in poll_res["messages"] if m.get("op") == "file.get.init"),
+                None,
+            )
+            while not stop_driver4 and req2 is None:
+                if sess4.pending_msgs:
+                    req2 = next(
+                        (m for m in sess4.pop_http_msgs() if m.get("op") == "file.get.init"),
+                        None,
+                    )
+                    if req2 is not None:
+                        break
+                await asyncio.sleep(0.01)
+            if stop_driver4 or req2 is None:
+                return
+            await hub.handle_http_reply(
+                "node-http-only",
+                {
+                    "node_id": "node-http-only",
+                    "messages": [
+                        Envelope.resp_ok(
+                            req2["id"],
+                            "file.get.init",
+                            {
+                                "xfer_id": "x-http-only-2",
+                                "stream_id": 705,
+                                "size": len(payload4),
+                                "chunk_size": 32768,
+                                "window": 4,
+                            },
+                        ).to_dict()
+                    ],
+                },
+            )
+            await hub.handle_http_frames(
+                "node-http-only",
+                Frame(
+                    kind=StreamKind.FILE_CHUNK,
+                    stream_id=705,
+                    seq=0,
+                    flags=FLAG_EOF,
+                    payload=payload4,
+                ).encode(),
+            )
+            await hub.handle_http_reply(
+                "node-http-only",
+                {
+                    "node_id": "node-http-only",
+                    "messages": [
+                        Envelope.event(
+                            "file.seg.hash",
+                            {
+                                "stream_id": 705,
+                                "seg_idx": 0,
+                                "offset": 0,
+                                "len": len(payload4),
+                                "sha256": sha4,
+                                "eof": True,
+                            },
+                        ).to_dict(),
+                        Envelope.event(
+                            "file.done",
+                            {
+                                "stream_id": 705,
+                                "xfer_id": "x-http-only-2",
+                                "size": len(payload4),
+                            },
+                        ).to_dict(),
+                    ],
+                },
+            )
+
+        driver4 = asyncio.create_task(_drive_http_only())
+        try:
+            res4 = await node4.get_file("/tmp/http_only.bin", dst4, timeout=0.3)
+        finally:
+            stop_driver4 = True
+            await driver4
+        assert res4.size == len(payload4)
+        assert res4.xfer_id == "x-http-only-2"
+        assert dst4.read_bytes() == payload4
+        assert len(sess4.mux.stream_receivers) == 0
+
+        # 5. Transient WS disconnect right after wait_for_node resolves retries as INTERNAL_ERROR and recovers
+        payload5 = b"ws-flap-then-recover"
+        put_init_count5 = 0
+        online_count5 = 0
+        stop_driver5 = False
+        active_sess5: list[Any] = [None, None]
+
+        def _make_ws_text5() -> Any:
+            async def _handler(text: str) -> None:
+                nonlocal put_init_count5
+                env = Envelope.from_json(text)
+                if env.type == "req" and env.op == "file.put.init":
+                    put_init_count5 += 1
+                    sid = 710 + put_init_count5
+                    xfer_id = f"x-flap-{put_init_count5}"
+                    asyncio.create_task(
+                        hub.handle_ws_text(
+                            active_sess5[0],
+                            Envelope.resp_ok(
+                                env.id,
+                                "file.put.init",
+                                {
+                                    "xfer_id": xfer_id,
+                                    "stream_id": sid,
+                                    "resume_id": "res-flap-1",
+                                    "chunk_size": 32768,
+                                    "window": 4,
+                                },
+                            ).to_json(),
+                        )
+                    )
+                elif env.type == "event" and env.op == "file.seg.hash":
+                    if put_init_count5 == 1:
+                        asyncio.create_task(
+                            hub.unregister_ws_connection(active_sess5[0], active_sess5[1])
+                        )
+                    else:
+                        asyncio.create_task(
+                            hub.handle_ws_text(
+                                active_sess5[0],
+                                Envelope.event(
+                                    "file.done",
+                                    {
+                                        "stream_id": (env.data or {})["stream_id"],
+                                        "xfer_id": f"x-flap-{put_init_count5}",
+                                        "size": len(payload5),
+                                    },
+                                ).to_json(),
+                            )
+                        )
+
+            return _handler
+
+        s5_1, t5_1 = await hub.register_ws_connection("node-ws-flap", _make_ws_text5(), _noop_bin)
+        active_sess5[0], active_sess5[1] = s5_1, t5_1
+        node5 = hub.get_node("node-ws-flap")
+
+        def _on_online5(h: Any) -> None:
+            nonlocal online_count5
+            if h.node_id == "node-ws-flap":
+                online_count5 += 1
+
+        off_online5 = hub.on_node_online(_on_online5)
+
+        async def _drive_reconnects5() -> None:
+            while not stop_driver5 and not hub._node_waiters:
+                await asyncio.sleep(0.01)
+            if stop_driver5:
+                return
+            s5_2, t5_2 = await hub.register_ws_connection(
+                "node-ws-flap", _make_ws_text5(), _noop_bin
+            )
+            active_sess5[0], active_sess5[1] = s5_2, t5_2
+            # Drop the newly registered WS before yielding to _ensure_stream_connected
+            await hub.unregister_ws_connection(s5_2, t5_2)
+
+            while not stop_driver5 and not hub._node_waiters:
+                await asyncio.sleep(0.01)
+            if stop_driver5:
+                return
+            s5_3, t5_3 = await hub.register_ws_connection(
+                "node-ws-flap", _make_ws_text5(), _noop_bin
+            )
+            active_sess5[0], active_sess5[1] = s5_3, t5_3
+
+        reconn_task5 = asyncio.create_task(_drive_reconnects5())
+        try:
+            res5 = await node5.put_file(payload5, "/tmp/flap.bin", timeout=0.15)
+        finally:
+            stop_driver5 = True
+            off_online5()
+            await reconn_task5
+        assert online_count5 == 2
+        assert put_init_count5 == 2
+        assert res5.size == len(payload5)
+        assert len(active_sess5[0].mux.stream_senders) == 0
+
+        # 6a. Removed & replaced while _ensure_stream_connected is waiting in wait_for_node
+        old_init6 = 0
+        new_init6 = 0
+        stop_driver6 = False
+        reg6: list[Any] = []
+
+        async def _ws_text6a(text: str) -> None:
+            nonlocal old_init6
+            env = Envelope.from_json(text)
+            if env.type == "req" and env.op == "file.put.init":
+                old_init6 += 1
+                asyncio.create_task(
+                    hub.handle_ws_text(
+                        reg6[0],
+                        Envelope.resp_ok(
+                            env.id,
+                            "file.put.init",
+                            {
+                                "xfer_id": "x-repl-1",
+                                "stream_id": 720,
+                                "resume_id": "res-repl-1",
+                                "chunk_size": 32768,
+                                "window": 4,
+                            },
+                        ).to_json(),
+                    )
+                )
+            elif env.type == "event" and env.op == "file.seg.hash":
+                asyncio.create_task(hub.unregister_ws_connection(reg6[0], reg6[1]))
+
+        async def _ws_text6a_new(text: str) -> None:
+            nonlocal new_init6
+            env = Envelope.from_json(text)
+            if env.type == "req" and env.op == "file.put.init":
+                new_init6 += 1
+
+        s6_1, t6_1 = await hub.register_ws_connection("node-replaced-wait", _ws_text6a, _noop_bin)
+        reg6.extend([s6_1, t6_1])
+        node6a = hub.get_node("node-replaced-wait")
+
+        async def _replace_while_waiting() -> None:
+            while not stop_driver6 and not hub._node_waiters:
+                await asyncio.sleep(0.01)
+            if stop_driver6:
+                return
+            await hub.remove_node("node-replaced-wait")
+            await hub.register_ws_connection("node-replaced-wait", _ws_text6a_new, _noop_bin)
+
+        repl_task6 = asyncio.create_task(_replace_while_waiting())
+        try:
+            with pytest.raises(OpsletError) as exc6a:
+                await node6a.put_file(b"replaced-while-waiting", "/tmp/repl1.bin", timeout=0.2)
+            assert exc6a.value.code == ErrorCode.NOT_FOUND
+        finally:
+            stop_driver6 = True
+            await repl_task6
+        assert old_init6 == 1
+        assert new_init6 == 0
+
+        # 6b. Removed before _ensure_stream_connected enters wait_for_node
+        init6b = 0
+        reg6b: list[Any] = []
+
+        async def _ws_text6b(text: str) -> None:
+            nonlocal init6b
+            env = Envelope.from_json(text)
+            if env.type == "req" and env.op == "file.put.init":
+                init6b += 1
+                asyncio.create_task(
+                    hub.handle_ws_text(
+                        reg6b[0],
+                        Envelope.resp_ok(
+                            env.id,
+                            "file.put.init",
+                            {
+                                "xfer_id": "x-repl-2",
+                                "stream_id": 721,
+                                "resume_id": "res-repl-2",
+                                "chunk_size": 32768,
+                                "window": 4,
+                            },
+                        ).to_json(),
+                    )
+                )
+            elif env.type == "event" and env.op == "file.seg.hash":
+                asyncio.create_task(hub.remove_node("node-removed-early"))
+
+        s6_2, _ = await hub.register_ws_connection("node-removed-early", _ws_text6b, _noop_bin)
+        reg6b.append(s6_2)
+        node6b = hub.get_node("node-removed-early")
+        with pytest.raises(OpsletError) as exc6b:
+            await node6b.put_file(b"removed-before-wait", "/tmp/repl2.bin", timeout=0.1)
+        assert exc6b.value.code == ErrorCode.NOT_FOUND
+        assert init6b == 1
+
+        # 7. Reverse HTTP get_file -> WS switch fails fast with NOT_SUPPORTED (avoids ACK-less stream stall)
+        await hub.handle_http_poll("node-http-to-ws", {"node": {"node_id": "node-http-to-ws"}})
+        node7 = hub.get_node("node-http-to-ws")
+        sess7 = hub._sessions["node-http-to-ws"]
+        ws_init7 = 0
+        stop_driver7 = False
+
+        async def _ws_text7(text: str) -> None:
+            nonlocal ws_init7
+            env = Envelope.from_json(text)
+            if env.type == "req" and env.op == "file.get.init":
+                ws_init7 += 1
+
+        async def _drive_http_to_ws() -> None:
+            while not stop_driver7 and not sess7.pending_msgs:
+                await asyncio.sleep(0.01)
+            if stop_driver7:
+                return
+            req1 = sess7.pop_http_msgs()[0]
+            await hub.handle_http_reply(
+                "node-http-to-ws",
+                {
+                    "node_id": "node-http-to-ws",
+                    "messages": [
+                        Envelope.resp_ok(
+                            req1["id"],
+                            "file.get.init",
+                            {
+                                "xfer_id": "x-http-to-ws-1",
+                                "stream_id": 730,
+                                "size": 1024,
+                                "chunk_size": 32768,
+                                "window": 4,
+                            },
+                        ).to_dict()
+                    ],
+                },
+            )
+            await hub.register_ws_connection("node-http-to-ws", _ws_text7, _noop_bin)
+
+        driver7 = asyncio.create_task(_drive_http_to_ws())
+        try:
+            with pytest.raises(OpsletError) as exc7:
+                await node7.get_file("/tmp/h2w.bin", tmp_path / "h2w.bin", timeout=0.15)
+            assert exc7.value.code == ErrorCode.NOT_SUPPORTED
+        finally:
+            stop_driver7 = True
+            await driver7
+        assert ws_init7 == 0
+        assert sess7.transport_type == "ws"
+        assert len(sess7.mux.stream_receivers) == 0
     finally:
         await hub.close()

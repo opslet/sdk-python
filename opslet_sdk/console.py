@@ -693,6 +693,118 @@ class NodeHandle:
             resume_id=resp_resume_id,
         )
 
+    async def _ensure_stream_connected(self, timeout_sec: float, op: str) -> None:
+        active_before = self._hub._get_session(self._session.node_id)
+        if active_before is not self._session:
+            if (
+                active_before is not None
+                and active_before.online
+                and active_before.transport_type == "http"
+            ):
+                raise OpsletError(
+                    ErrorCode.NOT_SUPPORTED,
+                    "stream file transfer cannot resume after switching to reverse HTTP transport",
+                    op=op,
+                )
+            raise OpsletError(
+                ErrorCode.NOT_FOUND,
+                f"node session no longer active: {self._session.node_id}",
+                op=op,
+            )
+        if self._session.online and self._session.transport_type == "http":
+            raise OpsletError(
+                ErrorCode.NOT_SUPPORTED,
+                "stream file transfer cannot resume after switching to reverse HTTP transport",
+                op=op,
+            )
+
+        current: NodeHandle | None = None
+        if not self._session.online or self._session.send_frame_fn is None:
+            current = await self._hub.wait_for_node(
+                self._session.node_id, timeout=min(30.0, timeout_sec)
+            )
+
+        active_after = self._hub._get_session(self._session.node_id)
+        resolved = current._session if current is not None else active_after
+        if (
+            resolved is not None and resolved.transport_type == "http"
+        ) or (
+            active_after is self._session and self._session.transport_type == "http"
+        ):
+            raise OpsletError(
+                ErrorCode.NOT_SUPPORTED,
+                "stream file transfer cannot resume after switching to reverse HTTP transport",
+                op=op,
+            )
+        if resolved is not self._session or active_after is not self._session:
+            raise OpsletError(
+                ErrorCode.NOT_FOUND,
+                f"node session no longer active: {self._session.node_id}",
+                op=op,
+            )
+        if not self._session.online or self._session.send_frame_fn is None:
+            raise OpsletError(
+                ErrorCode.INTERNAL_ERROR,
+                "node transport disconnected before stream transfer resumed",
+                op=op,
+            )
+
+    async def _ensure_reverse_http_connected(self, timeout_sec: float, op: str) -> None:
+        active_before = self._hub._get_session(self._session.node_id)
+        if active_before is not self._session:
+            if (
+                active_before is not None
+                and active_before.online
+                and active_before.transport_type != "http"
+            ):
+                raise OpsletError(
+                    ErrorCode.NOT_SUPPORTED,
+                    "reverse HTTP file download cannot resume after switching to stream transport",
+                    op=op,
+                )
+            raise OpsletError(
+                ErrorCode.NOT_FOUND,
+                f"node session no longer active: {self._session.node_id}",
+                op=op,
+            )
+        if self._session.online and self._session.transport_type != "http":
+            raise OpsletError(
+                ErrorCode.NOT_SUPPORTED,
+                "reverse HTTP file download cannot resume after switching to stream transport",
+                op=op,
+            )
+
+        current: NodeHandle | None = None
+        if not self._session.online:
+            current = await self._hub.wait_for_node(
+                self._session.node_id, timeout=min(30.0, timeout_sec)
+            )
+
+        active_after = self._hub._get_session(self._session.node_id)
+        resolved = current._session if current is not None else active_after
+        if (
+            resolved is not None and resolved.transport_type != "http"
+        ) or (
+            active_after is self._session and self._session.transport_type != "http"
+        ):
+            raise OpsletError(
+                ErrorCode.NOT_SUPPORTED,
+                "reverse HTTP file download cannot resume after switching to stream transport",
+                op=op,
+            )
+        if resolved is not self._session or active_after is not self._session:
+            raise OpsletError(
+                ErrorCode.NOT_FOUND,
+                f"node session no longer active: {self._session.node_id}",
+                op=op,
+            )
+        if not self._session.online:
+            raise OpsletError(
+                ErrorCode.INTERNAL_ERROR,
+                "node transport disconnected before reverse HTTP transfer resumed",
+                op=op,
+            )
+
     async def _put_file_stream(
         self,
         local_src: FileSource,
@@ -718,8 +830,7 @@ class NodeHandle:
             await fn(frame)
 
         async def _ensure_connected() -> None:
-            if not self._session.online or self._session.send_frame_fn is None:
-                await self._hub.wait_for_node(self._session.node_id, timeout=min(30.0, ack_timeout))
+            await self._ensure_stream_connected(ack_timeout, "file.put")
 
         return await _put_file_via_stream(
             local_src,
@@ -775,10 +886,10 @@ class NodeHandle:
             await fn(frame)
 
         async def _ensure_connected() -> None:
-            if not self._session.online or (is_stream and self._session.send_frame_fn is None):
-                await self._hub.wait_for_node(
-                    self._session.node_id, timeout=min(30.0, idle_timeout)
-                )
+            if is_stream:
+                await self._ensure_stream_connected(idle_timeout, "file.get")
+            else:
+                await self._ensure_reverse_http_connected(idle_timeout, "file.get")
 
         send_ack = _send_ack if is_stream else None
         send_ev = (
@@ -918,6 +1029,9 @@ class ConsoleHub:
 
     def list_nodes(self) -> list[NodeHandle]:
         return [NodeHandle(self, s) for s in self._sessions.values()]
+
+    def _get_session(self, node_id: str) -> _NodeSession | None:
+        return self._sessions.get(node_id)
 
     def get_node(self, node_id: str) -> NodeHandle:
         s = self._sessions.get(node_id)
