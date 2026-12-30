@@ -211,8 +211,7 @@ async def _spawn_stream_task(
         sid = int(data["stream_id"])
 
         def _cleanup() -> None:
-            mux.stream_tasks.pop(sid, None)
-            mux.clear_early(sid)
+            mux.unregister_task(sid, task)
 
         task = RemoteTask(
             task_id=str(data["task_id"]),
@@ -226,7 +225,7 @@ async def _spawn_stream_task(
             max_output_bytes=max_output_bytes,
             on_cleanup=_cleanup,
         )
-        mux.stream_tasks[sid] = task
+        mux.register_task(sid, task)
         holder["task"] = task
 
     try:
@@ -236,9 +235,8 @@ async def _spawn_stream_task(
         return task
     except BaseException:
         if "task" in holder:
-            sid = holder["task"].stream_id
-            mux.stream_tasks.pop(sid, None)
-            mux.clear_early(sid)
+            task = holder["task"]
+            mux.unregister_task(task.stream_id, task)
         raise
 
 

@@ -514,6 +514,8 @@ class SlidingWindowSender:
         source_mtime_ms: int = 0,
         on_progress: ProgressCallback | None = None,
     ) -> FileTransferResult:
+        if self._error is not None:
+            raise self._error
         sent_bytes = self.start_offset
         seg_idx = self.start_offset // self.segment_size
         seg_start = self.start_offset
@@ -1259,7 +1261,7 @@ async def _put_file_via_stream(
                 send_event=send_event_fn,
                 ack_timeout=ack_timeout,
             )
-            mux.stream_senders[sid] = sender
+            mux.register_sender(sid, sender)
             holder["sender"] = sender
 
         try:
@@ -1303,9 +1305,8 @@ async def _put_file_via_stream(
                 raise
         finally:
             if "sender" in holder:
-                sid = holder["sender"].stream_id
-                mux.stream_senders.pop(sid, None)
-                mux.clear_early(sid)
+                snd = holder["sender"]
+                mux.unregister_sender(snd.stream_id, snd)
 
     assert last_exc is not None
     raise last_exc
@@ -1424,7 +1425,7 @@ async def _get_file_via_stream(
                     idle_timeout=idle_timeout,
                     auto_abort_writer=False,
                 )
-                mux.stream_receivers[sid] = receiver
+                mux.register_receiver(sid, receiver)
                 holder["receiver"] = receiver
 
             prev_confirmed = confirmed_offset
@@ -1461,9 +1462,8 @@ async def _get_file_via_stream(
                     raise
             finally:
                 if "receiver" in holder:
-                    sid = holder["receiver"].stream_id
-                    mux.stream_receivers.pop(sid, None)
-                    mux.clear_early(sid)
+                    rcv = holder["receiver"]
+                    mux.unregister_receiver(rcv.stream_id, rcv)
         assert last_exc is not None
         raise last_exc
     except BaseException:

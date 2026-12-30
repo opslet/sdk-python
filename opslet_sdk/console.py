@@ -175,6 +175,7 @@ class _NodeSession:
         self.mux = _StreamMux(
             has_extra_consumer=lambda sid: sid in self.staged_by_stream,
             deliver_extra_event=self._deliver_staged_event,
+            fail_extra_stream=self._fail_staged_stream,
             on_fail_all=self._fail_staged,
         )
         self.pending_rpcs = self.mux.pending_rpcs
@@ -204,6 +205,19 @@ class _NodeSession:
                 staged.done_future.set_exception(OpsletError(code, reason, op="file.abort"))
             return True
         return False
+
+    def _fail_staged_stream(self, sid: int, reason: str) -> bool:
+        staged = self.staged_by_stream.get(sid)
+        if staged is None:
+            return False
+        if self.staged_by_stream.get(sid) is staged:
+            self.staged_by_stream.pop(sid, None)
+        if self.staged_by_xfer.get(staged.xfer_id) is staged:
+            self.staged_by_xfer.pop(staged.xfer_id, None)
+        if staged.done_future is not None and not staged.done_future.done():
+            staged.done_future.set_exception(OpsletError(ErrorCode.INTERNAL_ERROR, reason))
+        staged.cleanup()
+        return True
 
     def _fail_staged(self, err: OpsletError, _reason: str) -> None:
         for staged in list(self.staged_by_xfer.values()):
@@ -558,6 +572,7 @@ class NodeHandle:
                 )
                 s.staged_by_xfer[xfer_id] = staged
                 s.staged_by_stream[sid] = staged
+                s.mux.register_extra(sid)
                 holder["staged"] = staged
 
             await self.rpc("file.put.init", init_req, timeout=rpc_timeout, on_reply=_attach)
@@ -596,9 +611,11 @@ class NodeHandle:
             if "staged" in holder:
                 st = holder["staged"]
                 st.activity_event = None
-                s.staged_by_xfer.pop(st.xfer_id, None)
-                s.staged_by_stream.pop(st.stream_id, None)
-                s.mux.clear_early(st.stream_id)
+                if s.staged_by_xfer.get(st.xfer_id) is st:
+                    s.staged_by_xfer.pop(st.xfer_id, None)
+                if s.staged_by_stream.get(st.stream_id) is st:
+                    s.staged_by_stream.pop(st.stream_id, None)
+                    s.mux.unregister_extra(st.stream_id)
                 st.cleanup()
             elif temp_owned and file_path is not None:
                 file_path.unlink(missing_ok=True)
